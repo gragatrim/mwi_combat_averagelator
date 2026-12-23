@@ -294,6 +294,157 @@ export function buildCrateBuffs(
 }
 
 // =============================================================================
+// Guild Shrine Buffs
+// =============================================================================
+// Guild update: purchasable shrine buildings with per-level buff tracks.
+// Each shrine (e.g. Shrine of Force) has a combat buff track and a skilling
+// buff track, each leveled independently up to the shrine's maxLevel (20).
+// Only the combat track affects labyrinth fights; buff values are read
+// directly from the game data (guildBuffDetailMap) so future game updates
+// that tweak the numbers are picked up automatically.
+
+/**
+ * Shrine combat-track levels, keyed by shrine key (the part after
+ * "/guild_shrines/" in the hrid, e.g. "force"). 0 = not purchased.
+ */
+export type ShrineLevels = Record<string, number>;
+
+/** All shrine keys known to the game, with 0 levels (no shrines purchased). */
+export const EMPTY_SHRINE_LEVELS: ShrineLevels = {
+  force: 0,
+  tempo: 0,
+  spirit: 0,
+  rarity: 0,
+  scholar: 0,
+};
+
+/** A shrine's combat-track buff at level 1, with per-level scaling. */
+export interface ShrineCombatBuff {
+  typeHrid: string;
+  ratioBoost: number;
+  ratioBoostLevelBonus: number;
+  flatBoost: number;
+  flatBoostLevelBonus: number;
+}
+
+/** A shrine entry for UI display, in the game's sort order. */
+export interface ShrineEntry {
+  /** Shrine key (hrid suffix), e.g. "force". */
+  key: string;
+  /** Full shrine hrid, e.g. "/guild_shrines/force". */
+  hrid: string;
+  /** Display name, e.g. "Shrine of Force". */
+  name: string;
+  /** Maximum level for the shrine's buff tracks. */
+  maxLevel: number;
+  /** Raw combat-track buff data (level-1 values + per-level bonuses). */
+  combatBuffs: ShrineCombatBuff[];
+  /** Human-readable per-level effect, e.g. ["+0.3% Damage"]. */
+  combatEffectPerLevel: string[];
+}
+
+function fmtPct(fraction: number): string {
+  const s = (fraction * 100).toFixed(1);
+  return s.endsWith(".0") ? s.slice(0, -2) : s;
+}
+
+/** Human-readable description of one buff's per-level effect. */
+export function describeShrineBuffPerLevel(
+  buff: {
+    typeHrid: string;
+    ratioBoost: number;
+    flatBoost: number;
+  },
+  gameData: GameData
+): string {
+  const typeName =
+    gameData.buffTypeDetailMap[buff.typeHrid]?.name ??
+    buff.typeHrid.split("/").pop() ??
+    buff.typeHrid;
+  // Per-level boost = the level-1 value (Buff(data, 1) uses the base value;
+  // level scaling comes from *LevelBonus fields, which equal the base here).
+  if (buff.ratioBoost !== 0) return `+${fmtPct(buff.ratioBoost)}% ${typeName}`;
+  if (buff.flatBoost !== 0) {
+    // Sub-1 flat values (e.g. 0.004 cast speed) are percentages in disguise.
+    return buff.flatBoost < 1
+      ? `+${fmtPct(buff.flatBoost)}% ${typeName}`
+      : `+${buff.flatBoost} ${typeName}`;
+  }
+  return typeName;
+}
+
+/**
+ * List all shrines from game data (sorted by the game's sortIndex) with a
+ * description of each shrine's per-level combat-track effect.
+ * Returns [] if the game data predates the shrine update.
+ */
+export function getShrineEntries(gameData: GameData): ShrineEntry[] {
+  const shrines = gameData.guildShrineDetailMap;
+  const guildBuffs = gameData.guildBuffDetailMap;
+  if (!shrines) return [];
+
+  return Object.values(shrines)
+    .sort((a, b) => a.sortIndex - b.sortIndex)
+    .map((shrine) => {
+      const combatBuffs: ShrineCombatBuff[] = [];
+      const combatEffects: string[] = [];
+      if (guildBuffs) {
+        for (const gb of Object.values(guildBuffs)) {
+          if (gb.shrineHrid !== shrine.hrid || !gb.isCombat) continue;
+          for (const buff of gb.buffs) {
+            combatBuffs.push({
+              typeHrid: buff.typeHrid,
+              ratioBoost: buff.ratioBoost,
+              ratioBoostLevelBonus: buff.ratioBoostLevelBonus,
+              flatBoost: buff.flatBoost,
+              flatBoostLevelBonus: buff.flatBoostLevelBonus,
+            });
+            combatEffects.push(describeShrineBuffPerLevel(buff, gameData));
+          }
+        }
+      }
+      return {
+        key: shrine.hrid.split("/").pop() ?? shrine.hrid,
+        hrid: shrine.hrid,
+        name: shrine.name,
+        maxLevel: shrine.maxLevel ?? 20,
+        combatBuffs,
+        combatEffectPerLevel: combatEffects,
+      };
+    });
+}
+
+/**
+ * Build the combat-track buffs for the purchased shrine levels.
+ * A shrine at level N produces Buff(data, N), i.e.
+ * boost = base + (N-1) * perLevelBonus, matching the game data's intent.
+ * Only the combat tracks are included; skilling tracks don't affect fights.
+ */
+export function buildShrineBuffs(
+  shrineLevels: ShrineLevels | null | undefined,
+  gameData: GameData
+): Buff[] {
+  const shrines = gameData.guildShrineDetailMap;
+  const guildBuffs = gameData.guildBuffDetailMap;
+  if (!shrines || !guildBuffs || !shrineLevels) return [];
+
+  const buffs: Buff[] = [];
+  for (const [shrineHrid, shrine] of Object.entries(shrines)) {
+    const key = shrineHrid.split("/").pop() ?? shrineHrid;
+    const level = shrineLevels[key];
+    if (!level || level <= 0) continue;
+
+    for (const gb of Object.values(guildBuffs)) {
+      if (gb.shrineHrid !== shrineHrid || !gb.isCombat) continue;
+      for (const buffData of gb.buffs) {
+        buffs.push(new Buff(buffData, Math.min(level, shrine.maxLevel ?? level)));
+      }
+    }
+  }
+  return buffs;
+}
+
+// =============================================================================
 // Permanent Labyrinth Upgrade Buffs
 // =============================================================================
 // Token-purchased upgrades visible in the lab UI. Each level grants a flat or

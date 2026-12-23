@@ -125,6 +125,9 @@ export type TriggerConditionHrid =
 
 /** Buff type hrids. */
 export type BuffTypeHrid =
+  | "/buff_types/expose"
+  | "/buff_types/dragonbreath_resistance"
+  | "/buff_types/action_experience"
   | "/buff_types/accuracy"
   | "/buff_types/damage"
   | "/buff_types/fury_accuracy"
@@ -156,6 +159,8 @@ export type BuffTypeHrid =
   | "/buff_types/retaliation"
   | "/buff_types/healing_amplify"
   | "/buff_types/tenacity"
+  | "/buff_types/max_hitpoints"
+  | "/buff_types/max_manapoints"
   | "/buff_types/stamina_level"
   | "/buff_types/intelligence_level"
   | "/buff_types/attack_level"
@@ -275,6 +280,8 @@ export interface CombatStats {
   damageTaken: number;
 
   // --- Armor-based damage ---
+  overallResistanceDamageRatio?: number;
+  overallResistanceDamageRatioLevelBonus?: number;
   armorDamageRatio: number;
   hpDrainRatio: number;
 
@@ -293,6 +300,19 @@ export interface CombatStats {
 
   // --- Retaliation ---
   retaliation: number;
+
+  // --- Finisher (bonus damage vs targets below 50% HP) ---
+  finisher: number;
+
+  // --- Talismans (from belt) ---
+  talismanSlots?: number;
+  talismanPower?: number;
+  smite: number;
+  overkill: number;
+  echo: number;
+  shatter: number;
+  fortify: number;
+  consistency: number;
 }
 
 // =============================================================================
@@ -343,6 +363,7 @@ export interface CombatDetails {
   magicEvasionRating: number;
 
   // --- Derived total defenses ---
+  totalOverallResistance: number;
   totalArmor: number;
   totalWaterResistance: number;
   totalNatureResistance: number;
@@ -370,6 +391,8 @@ export interface BuffData {
   uniqueHrid: string;
   typeHrid: BuffTypeHrid | string;
   ratioBoost: number;
+  ratioBoostCap?: number;
+  isPerDamageDealt?: boolean;
   ratioBoostLevelBonus: number;
   flatBoost: number;
   flatBoostLevelBonus: number;
@@ -381,6 +404,8 @@ export interface BuffData {
 
 /** Runtime buff instance (after level scaling has been applied). */
 export interface BuffInstance {
+  ratioBoostCap?: number;
+  isPerDamageDealt?: boolean;
   uniqueHrid: string;
   typeHrid: BuffTypeHrid | string;
   ratioBoost: number;
@@ -409,6 +434,8 @@ export interface AbilityEffectData {
   bonusAccuracyRatioLevelBonus: number;
   damageOverTimeRatio: number;
   damageOverTimeDuration: number; // nanoseconds
+  overallResistanceDamageRatio?: number;
+  overallResistanceDamageRatioLevelBonus?: number;
   armorDamageRatio: number;
   armorDamageRatioLevelBonus: number;
   hpDrainRatio: number;
@@ -434,6 +461,8 @@ export interface AbilityEffect {
   bonusAccuracyRatio: number;
   damageOverTimeRatio: number;
   damageOverTimeDuration: number;
+  overallResistanceDamageRatio?: number;
+  overallResistanceDamageRatioLevelBonus?: number;
   armorDamageRatio: number;
   hpDrainRatio: number;
   pierceChance: number;
@@ -449,6 +478,7 @@ export interface AbilityEffect {
 
 /** Game data JSON shape for a single ability (from abilityDetailMap). */
 export interface AbilityData {
+  isCharged?: boolean;
   hrid: string;
   name: string;
   description: string;
@@ -625,6 +655,7 @@ export interface MonsterCombatDetailsData {
   smashEvasionRating: number;
   rangedEvasionRating: number;
   magicEvasionRating: number;
+  totalOverallResistance: number;
   totalArmor: number;
   totalWaterResistance: number;
   totalNatureResistance: number;
@@ -841,6 +872,38 @@ export interface HouseRoomData {
 }
 
 // =============================================================================
+// Guild Shrine Data (from guildShrineDetailMap / guildBuffDetailMap)
+// =============================================================================
+// Guild update: purchasable shrine buildings. Each shrine has up to two buff
+// tracks (combat and skilling) that are leveled independently.
+
+/** A guild shrine building (e.g. /guild_shrines/force = Shrine of Force). */
+export interface GuildShrineDetail {
+  hrid: string;
+  name: string;
+  maxLevel: number;
+  guildPointCosts: Record<string, number>;
+  sortIndex: number;
+}
+
+/** One purchasable buff track of a shrine (combat or skilling). */
+export interface GuildBuffDetail {
+  hrid: string;
+  shrineHrid: string;
+  /** true = applies during combat actions, false = applies during skilling. */
+  isCombat: boolean;
+  /** Buff granted at level 1; higher levels scale via *LevelBonus fields. */
+  buffs: BuffData[];
+  levelCosts: Record<
+    string,
+    {
+      guildTokenCost: number;
+      creditCosts: { itemHrid: string; count: number }[];
+    }
+  >;
+}
+
+// =============================================================================
 // Achievement Data (from achievementDetailMap)
 // =============================================================================
 
@@ -887,6 +950,55 @@ export interface LabyrinthShopItemDetail {
 }
 
 // =============================================================================
+// Talisman Data (from talismanInfo / talismanModifierDetailMap)
+// =============================================================================
+
+export type TalismanTypeHrid =
+  | "/talisman_types/combat"
+  | "/talisman_types/skilling";
+
+export interface TalismanInfo {
+  maxGrade: number;
+  maxModifierCount: number;
+  maxSlotCount: number;
+  maxCountPerCharacter?: number;
+  maxGroupNumber?: number;
+}
+
+export interface TalismanModifierDetail {
+  hrid: string;
+  name: string;
+  talismanTypeHrid: TalismanTypeHrid | string;
+  groupHrid: string;
+  scopeHrid: string;
+  targetHrid: string;
+  keys: string[];
+  isPercent: boolean;
+  gradeValues: number[];
+  weight: number;
+  sortIndex: number;
+}
+
+/** A single rolled modifier line on a talisman (grade is 1..6). */
+export interface TalismanLineConfig {
+  modifierHrid: string;
+  grade: number;
+}
+
+/** One socketed talisman with up to 4 modifier lines. */
+export interface TalismanItemConfig {
+  typeHrid: TalismanTypeHrid;
+  lines: TalismanLineConfig[];
+}
+
+/** Belt + socketed talismans configuration (supports both combat and skilling). */
+export interface BeltAndTalismansConfig {
+  beltHrid: string | null;
+  beltEnhancement: number;
+  talismans: TalismanItemConfig[];
+}
+
+// =============================================================================
 // Player Configuration (for import from MWI client data or user input)
 // =============================================================================
 
@@ -924,6 +1036,8 @@ export interface PlayerConfig {
   specialAbility: AbilityDTO | null;
   houseRooms: HouseRoomLevels;
   achievements: AchievementMap;
+  /** Optional combat talismans socketed into the player's belt. */
+  talismans?: TalismanItemConfig[];
   debuffOnLevelGap?: number;
 }
 
@@ -1060,6 +1174,10 @@ export interface SimulationResult {
  * included as generic record types for future use.
  */
 export interface GameData {
+  talismanInfo?: TalismanInfo;
+  talismanModifierDetailMap?: Record<string, TalismanModifierDetail>;
+  talismanTypeDetailMap?: Record<string, unknown>;
+  talismanIconDetailMap?: Record<string, unknown>;
   type: string;
   gameVersion: string;
   versionTimestamp: string;
@@ -1149,6 +1267,15 @@ export interface GameData {
   communityBuffTypeDetailMap: Record<string, unknown>;
   chatChannelTypeDetailMap: Record<string, unknown>;
   guildCharacterRoleDetailMap: Record<string, unknown>;
+
+  /** Guild shrines keyed by shrine hrid (optional in older game data). */
+  guildShrineDetailMap?: Record<string, GuildShrineDetail>;
+
+  /** Guild shrine buff tracks keyed by guild buff hrid (optional in older game data). */
+  guildBuffDetailMap?: Record<string, GuildBuffDetail>;
+
+  /** Guild buildings keyed by building hrid. */
+  guildBuildingDetailMap?: Record<string, unknown>;
   leaderboardTypeDetailMap: Record<string, unknown>;
   leaderboardCategoryDetailMap: Record<string, unknown>;
 

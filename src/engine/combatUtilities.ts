@@ -104,6 +104,23 @@ export interface HealResult {
 // CombatUtilities
 // =============================================================================
 
+function smiteMultiplier(attacker: CombatUnit, target: CombatUnit): number {
+  const smite = attacker.combatDetails.combatStats.smite;
+  return smite > 0 ? 1 + smite * Math.min(1, Math.max(0, target.combatDetails.maxHitpoints / 10_000)) : 1;
+}
+
+/** Shatter changes penetration on the critical portion of the roll only.
+ * Weight damage after resistance, since mitigation is nonlinear in penetration. */
+function mitigateRoll(
+  roll: number, criticalPortion: number, resistance: number, penetration: number, shatter: number
+): number {
+  if (resistance <= 0) return roll * ((100 - resistance) / 100);
+  const base = 100 / (100 + resistance / (1 + Math.max(0, penetration)));
+  if (!shatter || !criticalPortion) return roll * base;
+  const critical = 100 / (100 + resistance / (1 + Math.max(0, penetration + shatter)));
+  return (roll - criticalPortion) * base + criticalPortion * critical;
+}
+
 class CombatUtilities {
   // ---------------------------------------------------------------------------
   // getTarget - find the first living enemy
@@ -138,7 +155,8 @@ class CombatUtilities {
   static processAttack(
     source: CombatUnit,
     target: CombatUnit,
-    abilityEffect: AbilityEffect | null = null
+    abilityEffect: AbilityEffect | null = null,
+    carriedDamage = 0
   ): AttackResult {
     // -----------------------------------------------------------------------
     // 1. Determine combat style & damage type
@@ -290,16 +308,20 @@ class CombatUtilities {
     const baseDamageRatio = abilityEffect ? abilityEffect.damageRatio : 1;
 
     const armorDamageRatioFlat = abilityEffect
-      ? abilityEffect.armorDamageRatio * source.combatDetails.totalArmor
+      ? abilityEffect.armorDamageRatio * source.combatDetails.totalArmor + (abilityEffect.overallResistanceDamageRatio ?? 0) * source.combatDetails.totalOverallResistance
       : 0;
 
-    const sourceMinDamage =
+    let sourceMinDamage =
       sourceDamageMultiplier * (1 + baseDamageFlat + armorDamageRatioFlat);
     const sourceMaxDamage =
       sourceDamageMultiplier *
       (baseDamageRatio * sourceAutoAttackMaxDamage +
         baseDamageFlat +
         armorDamageRatioFlat);
+    // Consistency raises the lower endpoint of the auto attack roll.
+    if (!abilityEffect && source.combatDetails.combatStats.consistency > 0) {
+      sourceMinDamage = Math.max(sourceMinDamage, sourceMaxDamage * source.combatDetails.combatStats.consistency);
+    }
 
     // -----------------------------------------------------------------------
     // 6. Expected damage incorporating crit (replaces stochastic crit roll)
@@ -317,21 +339,32 @@ class CombatUtilities {
     const critDamage = sourceMaxDamage * (1 + bonusCritDamage);
 
     const effectiveCritChance = Math.min(critChance, 1);
-    let damageRoll =
+    const averageRoll =
       (1 - effectiveCritChance) * avgNonCritDamage +
       effectiveCritChance * critDamage;
 
     // -----------------------------------------------------------------------
     // 7. Apply damage multipliers (task damage, damage taken, auto/ability)
     // -----------------------------------------------------------------------
-    damageRoll *= 1 + source.combatDetails.combatStats.taskDamage;
+    let damageRoll = averageRoll * (1 + source.combatDetails.combatStats.taskDamage);
     damageRoll *= 1 + target.combatDetails.combatStats.damageTaken;
+    damageRoll *= smiteMultiplier(source, target);
 
     if (!abilityEffect) {
       damageRoll +=
         damageRoll * source.combatDetails.combatStats.autoAttackDamage;
     } else {
       damageRoll *= 1 + source.combatDetails.combatStats.abilityDamage;
+    }
+
+    // Finisher: deals bonus damage to targets below 50% HP
+    if (
+      source.combatDetails.combatStats.finisher > 0 &&
+      target.combatDetails.maxHitpoints > 0 &&
+      target.combatDetails.currentHitpoints <
+        target.combatDetails.maxHitpoints * 0.5
+    ) {
+      damageRoll *= 1 + source.combatDetails.combatStats.finisher;
     }
 
     // Store pre-mitigation damage for pierce chain / retaliation reference
@@ -352,22 +385,15 @@ class CombatUtilities {
     // Instead of branching on hit/miss, we always compute damage and scale
     // the result by hitChance.
 
-    let penetratedTargetResistance = targetResistance;
-    if (sourcePenetration > 0 && targetResistance > 0) {
-      penetratedTargetResistance = targetResistance / (1 + sourcePenetration);
-    }
-
-    let targetDamageTakenRatio =
-      100 / (100 + penetratedTargetResistance);
-    if (penetratedTargetResistance < 0) {
-      targetDamageTakenRatio =
-        (100 - penetratedTargetResistance) / 100;
-    }
-
-    // Expected damage = hitChance * ceil(mitigated damage)
-    // The game applies Math.ceil after mitigation, so we do the same.
-    const mitigatedDamage = Math.ceil(targetDamageTakenRatio * damageRoll);
-    let damageDone = hitChance * mitigatedDamage;
+    const shatter = source.combatDetails.combatStats.shatter;
+    const criticalPortion = shatter && averageRoll > 0
+      ? damageRoll * (effectiveCritChance * critDamage / averageRoll) : 0;
+    const mitigatedDamage = Math.ceil(mitigateRoll(
+      damageRoll, criticalPortion, targetResistance, sourcePenetration, shatter
+    ));
+    // Overkill is true damage on a landed hit. It contributes to drain and
+    // any bleed/burn sized from that hit, but is never amplified or mitigated.
+    let damageDone = hitChance * (mitigatedDamage + carriedDamage);
 
     // No HP clamp here — the simulator clamps at the damage-application point
     // (deterministicSimulator.ts). Clamping here would undercount life steal,
@@ -382,19 +408,6 @@ class CombatUtilities {
     let thornDamageDone = 0;
 
     if (targetThornPower > 0.0 && targetResistance > -99.0) {
-      let penetratedSourceResistance = sourceResistance;
-      if (sourceResistance > 0) {
-        penetratedSourceResistance =
-          sourceResistance / (1 + targetPenetration);
-      }
-
-      let sourceDamageTakenRatio =
-        100.0 / (100 + penetratedSourceResistance);
-      if (penetratedSourceResistance < 0) {
-        sourceDamageTakenRatio =
-          (100 - penetratedSourceResistance) / 100;
-      }
-
       const targetTaskDamageMultiplier =
         1.0 + target.combatDetails.combatStats.taskDamage;
       const sourceDamageTakenMultiplier =
@@ -409,8 +422,18 @@ class CombatUtilities {
         targetThornPower;
 
       // randomInt(1, thornMaxDamage) -> (1 + thornMaxDamage) / 2
-      const thornsDamageRoll = CombatUtilities.randomInt(1, thornMaxDamage);
-      const mitigatedThornsDamage = Math.ceil(sourceDamageTakenRatio * thornsDamageRoll);
+      const defenderAmplify = damageType === "/damage_types/water" ? target.combatDetails.combatStats.waterAmplify
+        : damageType === "/damage_types/nature" ? target.combatDetails.combatStats.natureAmplify
+        : damageType === "/damage_types/fire" ? target.combatDetails.combatStats.fireAmplify
+        : target.combatDetails.combatStats.physicalAmplify;
+      const critRate = Math.max(0, Math.min(1, target.combatDetails.combatStats.criticalRate));
+      const boostedMax = thornMaxDamage * (1 + defenderAmplify) * smiteMultiplier(target, source);
+      const criticalThorns = critRate * boostedMax * (1 + target.combatDetails.combatStats.criticalDamage);
+      const thornsDamageRoll = (1 - critRate) * (1 + boostedMax) / 2 + criticalThorns;
+      const mitigatedThornsDamage = Math.ceil(mitigateRoll(
+        thornsDamageRoll, criticalThorns, sourceResistance, targetPenetration,
+        target.combatDetails.combatStats.shatter
+      ));
 
       thornDamageDone = Math.min(
         mitigatedThornsDamage,
@@ -432,20 +455,6 @@ class CombatUtilities {
 
       // In the original, retaliation only fires on hit.  Deterministic:
       // scale by retaliationHitChance.
-      let sourceEffectiveArmor = source.combatDetails.totalArmor;
-      if (sourceEffectiveArmor > 0) {
-        sourceEffectiveArmor =
-          sourceEffectiveArmor /
-          (1.0 + target.combatDetails.combatStats.armorPenetration);
-      }
-
-      let sourceDamageTakenRatioRet =
-        100.0 / (100.0 + sourceEffectiveArmor);
-      if (sourceEffectiveArmor < 0) {
-        sourceDamageTakenRatioRet =
-          (100.0 - sourceEffectiveArmor) / 100.0;
-      }
-
       const targetTaskDamageMultiplierRet =
         1.0 + target.combatDetails.combatStats.taskDamage;
       const sourceDamageTakenMultiplierRet =
@@ -470,12 +479,14 @@ class CombatUtilities {
         (target.combatDetails.defensiveMaxDamage + premitigatedDamage);
 
       // randomInt(min, max) -> (min + max) / 2, then scale by hit chance
-      const retaliationDamageRoll = CombatUtilities.randomInt(
-        retaliationMinDamage,
-        retaliationMaxDamage
+      const critRate = Math.max(0, Math.min(1, target.combatDetails.combatStats.criticalRate));
+      const boost = (1 + target.combatDetails.combatStats.physicalAmplify) * smiteMultiplier(target, source);
+      const criticalRetaliation = boost * critRate * retaliationMaxDamage * (1 + target.combatDetails.combatStats.criticalDamage);
+      const retaliationDamageRoll = boost * (1 - critRate) * (retaliationMinDamage + retaliationMaxDamage) / 2 + criticalRetaliation;
+      const mitigatedRetaliationDamage = mitigateRoll(
+        retaliationDamageRoll, criticalRetaliation, source.combatDetails.totalArmor,
+        target.combatDetails.combatStats.armorPenetration, target.combatDetails.combatStats.shatter
       );
-      const mitigatedRetaliationDamage =
-        sourceDamageTakenRatioRet * retaliationDamageRoll;
 
       retaliationDamageDone =
         retaliationHitChance *

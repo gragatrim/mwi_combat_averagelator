@@ -10,7 +10,11 @@ import {
   LABYRINTH_SKILL_NAMES,
 } from "./constants";
 import { calcSkillRoomProb, calcEnhancingRoomProb, estimateSuccessRate } from "./markovChain";
-import { computeSkillBuffs, type SkillUpgradeOverride } from "./skillBuffs";
+import {
+  computeSkillBuffs,
+  type SkillUpgradeOverride,
+  type SkillWhatIfOverrides,
+} from "./skillBuffs";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RawCharData = Record<string, any>;
@@ -30,7 +34,7 @@ export function computeMaxClearableLevel(
   const baseTime = isEnhancing ? BASE_ENHANCING_ACTION_TIME_MS : BASE_SKILL_ACTION_TIME_MS;
   const workTimeMs = baseTime / (1 + buffs.actionSpeed);
 
-  let lo = 1, hi = 400, best = 0;
+  let lo = 1, hi = 500, best = 0;
 
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
@@ -65,7 +69,8 @@ export function computeAllSkillThresholds(
   gameData: GameData,
   baseLevels: Record<string, number>,
   skipSkills: [string, string, number][] | null,
-  upgradeOverride?: SkillUpgradeOverride
+  upgradeOverride?: SkillUpgradeOverride,
+  whatIf?: SkillWhatIfOverrides
 ): SkillRoomData[] {
   const results: SkillRoomData[] = [];
 
@@ -84,7 +89,7 @@ export function computeAllSkillThresholds(
     if (base === 0) continue;
 
     // Seals are intentionally not applied — they have no effect in labyrinth.
-    const buffs = computeSkillBuffs(skillName, charData, gameData, upgradeOverride);
+    const buffs = computeSkillBuffs(skillName, charData, gameData, upgradeOverride, whatIf);
 
     const calcMc = computeMaxClearableLevel(skillName, buffs, base);
     const eff = base + buffs.levelBoost;

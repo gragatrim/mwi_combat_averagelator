@@ -26,7 +26,9 @@ describe("Full Character Data + Labyrinth", () => {
     const parsed = parseFullCharacterData(fullCharJson, gameData);
 
     expect(parsed.hrid).toBe("gragatrim");
-    expect(parsed.combatLoadouts.length).toBe(10);
+    const source = JSON.parse(fullCharJson).characterLoadoutMap as Record<string, { actionTypeHrid: string }>;
+    const combatIds = Object.keys(source).filter(id => source[id].actionTypeHrid === "/action_types/combat");
+    expect(parsed.combatLoadouts.map(l => l.id)).toEqual(combatIds);
 
     // Check that each loadout has a valid PlayerConfig
     for (const loadout of parsed.combatLoadouts) {
@@ -46,16 +48,14 @@ describe("Full Character Data + Labyrinth", () => {
   });
 
   it("should find labyrinth-specific loadouts by name", () => {
-    const parsed = parseFullCharacterData(fullCharJson, gameData);
-    const labLoadouts = parsed.combatLoadouts.filter((l) =>
-      l.name.toLowerCase().includes("lab")
-    );
-
-    console.log(
-      "Lab loadouts:",
-      labLoadouts.map((l) => l.name)
-    );
-    expect(labLoadouts.length).toBeGreaterThanOrEqual(4);
+    const raw = JSON.parse(fullCharJson);
+    delete raw.characterSetting;
+    const parsed = parseFullCharacterData(JSON.stringify(raw), gameData);
+    for (const monster of getLabyrinthMonsters(gameData)) {
+      const id = parsed.labyrinthMonsterLoadouts[monster];
+      const assigned = parsed.combatLoadouts.find(l => l.id === id);
+      expect(assigned?.name.toLowerCase()).toBe(monster.split("/").pop()!.replaceAll("_", " "));
+    }
   });
 
   it("should parse labyrinth per-monster loadout assignments", () => {
@@ -89,9 +89,11 @@ describe("Full Character Data + Labyrinth", () => {
 
   it("should run labyrinth with a single loadout", { timeout: 30_000 }, () => {
     const parsed = parseFullCharacterData(fullCharJson, gameData);
-    const rangedLab = parsed.combatLoadouts.find((l) =>
-      l.name.toLowerCase().includes("ranged lab")
-    );
+    const rangedLab = parsed.combatLoadouts.find(l => {
+      const weapon = l.config.equipment["/equipment_types/two_hand"] ?? l.config.equipment["/equipment_types/main_hand"];
+      return weapon && gameData.itemDetailMap[weapon.hrid].equipmentDetail?.combatStats.combatStyleHrids?.includes("/combat_styles/ranged")
+        && Object.values(parsed.labyrinthMonsterLoadouts).includes(l.id);
+    });
     expect(rangedLab).toBeTruthy();
 
     const crateBuffs = buildCrateBuffs("expert", "expert");

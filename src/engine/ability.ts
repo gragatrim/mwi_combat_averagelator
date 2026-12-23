@@ -128,6 +128,8 @@ const abilityFromCombatStat: Record<string, AbilityData> = {
 
 function createBuffInstance(buff: BuffData, level: number): BuffInstance {
   return {
+    ratioBoostCap: buff.ratioBoostCap ?? 0,
+    isPerDamageDealt: buff.isPerDamageDealt ?? false,
     uniqueHrid: buff.uniqueHrid,
     typeHrid: buff.typeHrid,
     ratioBoost: buff.ratioBoost + (level - 1) * buff.ratioBoostLevelBonus,
@@ -230,6 +232,7 @@ class Ability {
           (this.level - 1) * effect.bonusAccuracyRatioLevelBonus,
         damageOverTimeRatio: effect.damageOverTimeRatio,
         damageOverTimeDuration: effect.damageOverTimeDuration,
+        overallResistanceDamageRatio: (effect.overallResistanceDamageRatio ?? 0) + (this.level - 1) * (effect.overallResistanceDamageRatioLevelBonus ?? 0),
         armorDamageRatio:
           effect.armorDamageRatio +
           (this.level - 1) * effect.armorDamageRatioLevelBonus,

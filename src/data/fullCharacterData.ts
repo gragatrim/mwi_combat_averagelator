@@ -20,6 +20,7 @@ import type {
   EquipmentSlotHrid,
   GameData,
 } from "../engine/types";
+import { parseLoadoutTalismans } from "./talismans";
 
 // =============================================================================
 // Types
@@ -205,6 +206,11 @@ export function parseFullCharacterData(
       abilityLevels,
       gameData
     );
+    if (config.equipment["/equipment_types/belt"]) {
+      config.talismans = parseLoadoutTalismans(
+        data.characterTalismans, loadout.talismanIdMap, "/talisman_types/combat", gameData
+      );
+    }
 
     // When useExactEnhancement is false (default), upgrade each equipped item
     // to the highest enhancement level the player owns for that item hrid.

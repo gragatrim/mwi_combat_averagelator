@@ -8,8 +8,10 @@ import type { GameData, PlayerConfig } from "../../engine/types";
 import type {
   CrateTier,
   LabyrinthProgress,
+  ShrineEntry,
+  ShrineLevels,
 } from "../../features/labyrinthSimulator";
-import { getLabyrinthMonsters, computeAdjustedLevel, DEFAULT_LEVEL_CV } from "../../features/labyrinthSimulator";
+import { getLabyrinthMonsters, computeAdjustedLevel, DEFAULT_LEVEL_CV, getShrineEntries } from "../../features/labyrinthSimulator";
 import {
   parseFullCharacterData,
   type FullCharacterData,
@@ -29,8 +31,14 @@ import type {
 } from "../../optimizer/labyrinthOptimizer.worker";
 import { serializeCharData } from "../../optimizer/labyrinthOptimizer.worker";
 import type { XpBonusSettings } from "../../hooks/useSimulation";
-import { saveLabJson, loadLabJson } from "../../hooks/usePersistedCharData";
+import { saveLabJson, loadLabJson, saveShrineLevels, loadShrineLevels, saveLabWhatIf } from "../../hooks/usePersistedCharData";
 import { labMonsterOrderByHrid } from "../../features/labyrinthAnalyzer/constants";
+import {
+  applyCombatWhatIfToConfig,
+  applyCombatWhatIfToCharData,
+  type LabWhatIfState,
+} from "../../features/labWhatIf";
+import LabWhatIfPanel from "./LabWhatIfPanel";
 
 // ---------------------------------------------------------------------------
 // Props
@@ -46,13 +54,19 @@ interface LabyrinthPanelProps {
     successRate: number,
     loadoutNameMap: Record<string, string>,
     defaultLoadoutName: string,
-    labUpgrades: LabyrinthUpgradeState | null
+    labUpgrades: LabyrinthUpgradeState | null,
+    shrineLevels: ShrineLevels | null
   ) => void;
   isRunning: boolean;
   progress?: LabyrinthProgress | null;
   xpBonuses: XpBonusSettings;
   /** Callback to expose raw character JSON data for floor analysis */
   onRawCharData?: (rawData: Record<string, unknown> | null) => void;
+  /** Hypothetical patch gear & talismans state (shared with Floor Analysis). */
+  whatIfState: LabWhatIfState;
+  onWhatIfChange: (next: LabWhatIfState) => void;
+  /** Callback to expose active labyrinth upgrade levels to Floor Analysis. */
+  onLabUpgradesChange?: (upgrades: LabyrinthUpgradeState) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -130,6 +144,9 @@ export default function LabyrinthPanel({
   progress,
   xpBonuses,
   onRawCharData,
+  whatIfState,
+  onWhatIfChange,
+  onLabUpgradesChange,
 }: LabyrinthPanelProps) {
   // --- Character data state ---
   const [jsonText, setJsonText] = useState(() => loadLabJson() ?? "");
@@ -147,6 +164,11 @@ export default function LabyrinthPanel({
   // --- Crate state ---
   const [coffeeCrate, setCoffeeCrate] = useState<CrateTier>("none");
   const [foodCrate, setFoodCrate] = useState<CrateTier>("none");
+
+  // --- Guild shrine state (persisted; shrine levels are guild-wide) ---
+  const [shrineLevels, setShrineLevels] = useState<Record<string, number>>(
+    () => loadShrineLevels() ?? {}
+  );
 
   // --- Clear rate state ---
   const [successRate, setSuccessRate] = useState(0.5);
@@ -181,6 +203,11 @@ export default function LabyrinthPanel({
   const loadouts = charData?.combatLoadouts ?? [];
   const defaultLoadout =
     loadouts.find((l) => l.id === defaultLoadoutId) ?? null;
+
+  const shrineEntries = useMemo(
+    () => getShrineEntries(gameData),
+    [gameData]
+  );
 
   const monsterOptions = useMemo(() => {
     return [...getLabyrinthMonsters(gameData)]
@@ -244,6 +271,21 @@ export default function LabyrinthPanel({
     saveLabJson(jsonText);
   }, [jsonText]);
 
+  // Persist shrine levels whenever they change
+  useEffect(() => {
+    saveShrineLevels(shrineLevels);
+  }, [shrineLevels]);
+
+  // Persist what-if gear & talisman selections
+  useEffect(() => {
+    saveLabWhatIf(whatIfState);
+  }, [whatIfState]);
+
+  // Expose lab upgrade edits to App / Floor Analysis
+  useEffect(() => {
+    onLabUpgradesChange?.(labUpgrades);
+  }, [labUpgrades, onLabUpgradesChange]);
+
   // --- Run handler ---
   const handleRun = useCallback(() => {
     if (!defaultLoadout) return;
@@ -254,14 +296,24 @@ export default function LabyrinthPanel({
       if (loadoutId) {
         const loadout = loadouts.find((l) => l.id === loadoutId);
         if (loadout) {
-          loadoutMap[monsterHrid] = loadout.config;
+          loadoutMap[monsterHrid] = applyCombatWhatIfToConfig(
+            loadout.config,
+            whatIfState,
+            gameData
+          );
           loadoutNameMap[monsterHrid] = loadout.name;
         }
       }
     }
 
-    onRun(defaultLoadout.config, coffeeCrate, foodCrate, loadoutMap, successRate, loadoutNameMap, defaultLoadout.name, labUpgrades);
-  }, [defaultLoadout, monsterOverrides, loadouts, coffeeCrate, foodCrate, successRate, onRun, labUpgrades]);
+    const effectiveDefault = applyCombatWhatIfToConfig(
+      defaultLoadout.config,
+      whatIfState,
+      gameData
+    );
+
+    onRun(effectiveDefault, coffeeCrate, foodCrate, loadoutMap, successRate, loadoutNameMap, defaultLoadout.name, labUpgrades, shrineLevels);
+  }, [defaultLoadout, monsterOverrides, loadouts, coffeeCrate, foodCrate, successRate, onRun, labUpgrades, shrineLevels, whatIfState, gameData]);
 
   // --- Optimizer handlers ---
   const handleOptimize = useCallback(() => {
@@ -312,14 +364,21 @@ export default function LabyrinthPanel({
       optWorkerRef.current = null;
     };
 
+    const effectiveCharData = applyCombatWhatIfToCharData(
+      charData,
+      whatIfState,
+      gameData
+    );
+
     const startMsg: LabOptWorkerStartMessage = {
       type: "start",
-      charData: serializeCharData(charData),
+      charData: serializeCharData(effectiveCharData),
       defaultLoadoutId,
       monsterOverrides,
       coffeeCrate,
       foodCrate,
       labUpgrades,
+      shrineLevels,
       wisdomBuffBonus: computeWisdomBuffBonus(xpBonuses),
       gameData,
       successRate,
@@ -329,7 +388,7 @@ export default function LabyrinthPanel({
       ownedBackOnly,
     };
     worker.postMessage(startMsg);
-  }, [charData, defaultLoadout, defaultLoadoutId, monsterOverrides, coffeeCrate, foodCrate, labUpgrades, xpBonuses, gameData, successRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly]);
+  }, [charData, defaultLoadout, defaultLoadoutId, monsterOverrides, coffeeCrate, foodCrate, labUpgrades, shrineLevels, xpBonuses, gameData, successRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly, whatIfState]);
 
   const handleCancelOptimize = useCallback(() => {
     if (optWorkerRef.current) {
@@ -358,9 +417,10 @@ export default function LabyrinthPanel({
       successRate,
       loadoutNameMap,
       defaultLoadout.name,
-      labUpgrades
+      labUpgrades,
+      shrineLevels
     );
-  }, [optResult, defaultLoadout, coffeeCrate, foodCrate, successRate, onRun, labUpgrades]);
+  }, [optResult, defaultLoadout, coffeeCrate, foodCrate, successRate, onRun, labUpgrades, shrineLevels]);
 
   const canRun = !!defaultLoadout && !isRunning && !optRunning;
   const canOptimize = !!charData && !!defaultLoadout && !isRunning && !optRunning;
@@ -596,6 +656,78 @@ export default function LabyrinthPanel({
       </div>
 
       {/* ================================================================= */}
+      {/* Patch Gear & Talismans (What-If)                                  */}
+      {/* ================================================================= */}
+      <LabWhatIfPanel
+        gameData={gameData}
+        state={whatIfState}
+        onChange={onWhatIfChange}
+        disabled={isRunning || optRunning}
+      />
+
+      {/* ================================================================= */}
+      {/* Guild Shrines                                                     */}
+      {/* ================================================================= */}
+      {shrineEntries.length > 0 && (
+        <div className="bg-gray-800 rounded-lg border border-gray-700 p-4 space-y-3">
+          <h2 className="text-sm font-semibold text-gray-200 uppercase tracking-wider">
+            Guild Shrines
+          </h2>
+          <div className="text-[10px] text-gray-500 leading-relaxed">
+            Level of each shrine's combat track (0&ndash;{shrineEntries[0].maxLevel}).
+            Skilling tracks don't affect labyrinth fights. Levels are guild-wide
+            and saved locally.
+          </div>
+          <div className="space-y-1.5">
+            {shrineEntries.map((s) => {
+              const level = shrineLevels[s.key] ?? 0;
+              return (
+                <div
+                  key={s.key}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs text-gray-300">{s.name}</div>
+                    <div className="text-[10px] text-gray-500 truncate">
+                      {s.combatEffectPerLevel.length > 0
+                        ? s.combatEffectPerLevel.join(" \u00b7 ")
+                        : "no combat effect"}
+                      {" /lvl"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="text-[10px] text-gray-500">lv</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={s.maxLevel}
+                      step={1}
+                      value={level}
+                      disabled={isRunning}
+                      aria-label={`${s.name} shrine level`}
+                      onChange={(event) =>
+                        setShrineLevels((prev) => ({
+                          ...prev,
+                          [s.key]: Math.max(
+                            0,
+                            Math.min(
+                              s.maxLevel,
+                              Math.floor(Number(event.target.value) || 0)
+                            )
+                          ),
+                        }))
+                      }
+                      className="w-14 rounded border border-gray-600 bg-gray-900 px-1 py-0.5 text-center text-[11px] text-gray-200 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
       {/* Active Buff Levels                                                */}
       {/* ================================================================= */}
       <ActiveBuffsPanel
@@ -605,6 +737,9 @@ export default function LabyrinthPanel({
         coffeeCrate={coffeeCrate}
         foodCrate={foodCrate}
         xpBonuses={xpBonuses}
+        shrineEntries={shrineEntries}
+        shrineLevels={shrineLevels}
+        gameData={gameData}
       />
 
       {/* ================================================================= */}
@@ -1213,6 +1348,28 @@ function UpgradeRow({
   );
 }
 
+/** Total effect of a shrine's combat track at a given level. */
+function shrineTotalEffect(
+  entry: ShrineEntry,
+  level: number,
+  gameData: GameData
+): string {
+  if (level <= 0) return "";
+  return entry.combatBuffs
+    .map((b) => {
+      const ratio = b.ratioBoost + (level - 1) * b.ratioBoostLevelBonus;
+      const flat = b.flatBoost + (level - 1) * b.flatBoostLevelBonus;
+      const name =
+        gameData.buffTypeDetailMap[b.typeHrid]?.name ??
+        (b.typeHrid.split("/").pop() ?? b.typeHrid);
+      if (ratio !== 0) return `${pct(ratio)} ${name}`;
+      if (flat !== 0)
+        return flat < 1 ? `${pct(flat)} ${name}` : `+${flat} ${name}`;
+      return name;
+    })
+    .join(" \u00b7 ");
+}
+
 function ActiveBuffsPanel({
   charData,
   upgrades,
@@ -1220,6 +1377,9 @@ function ActiveBuffsPanel({
   coffeeCrate,
   foodCrate,
   xpBonuses,
+  shrineEntries,
+  shrineLevels,
+  gameData,
 }: {
   charData: FullCharacterData | null;
   upgrades: LabyrinthUpgradeState;
@@ -1227,6 +1387,9 @@ function ActiveBuffsPanel({
   coffeeCrate: CrateTier;
   foodCrate: CrateTier;
   xpBonuses: XpBonusSettings;
+  shrineEntries: ShrineEntry[];
+  shrineLevels: Record<string, number>;
+  gameData: GameData;
 }) {
   const coffeeBoost = COFFEE_LEVEL_BOOST[coffeeCrate];
   const coffeeBuffs = COFFEE_COMBAT_BUFFS[coffeeCrate];
@@ -1278,6 +1441,32 @@ function ActiveBuffsPanel({
           <UpgradeRow label="Double Progress" upgradeKey="skillDoubleProgress" levels={upgrades} onChange={onUpgradesChange} />
         </div>
       </div>
+
+      {/* Guild shrines */}
+      {shrineEntries.length > 0 && (
+        <div>
+          <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">
+            Guild Shrines (combat track)
+          </div>
+          <div className="space-y-0.5">
+            {shrineEntries.map((s) => {
+              const level = shrineLevels[s.key] ?? 0;
+              const total = shrineTotalEffect(s, level, gameData);
+              return (
+                <BuffRow
+                  key={s.key}
+                  label={`${s.name.replace(/^Shrine of /, "")} (lv ${level}/${s.maxLevel})`}
+                  value={total || "\u2014"}
+                  dim={level === 0}
+                />
+              );
+            })}
+          </div>
+          <div className="text-[10px] text-gray-600 mt-1">
+            Rare Find (loot) and Wisdom (XP) don't change max level &mdash; only kill-speed and survivability buffs do.
+          </div>
+        </div>
+      )}
 
       {/* Coffee crate */}
       <div>

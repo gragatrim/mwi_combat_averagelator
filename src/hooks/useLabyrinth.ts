@@ -8,11 +8,13 @@ import type { XpBonusSettings } from "./useSimulation";
 import {
   buildCrateBuffs,
   buildLabyrinthUpgradeBuffs,
+  buildShrineBuffs,
   findAllLabyrinthLevels,
   type CrateTier,
   type LabyrinthResult,
   type LabyrinthProgress,
   type LabyrinthUpgradeLevels,
+  type ShrineLevels,
 } from "../features/labyrinthSimulator";
 
 export interface UseLabyrinthReturn {
@@ -28,7 +30,8 @@ export interface UseLabyrinthReturn {
     gameData: GameData,
     monsterLoadoutMap?: Record<string, PlayerConfig>,
     successRate?: number,
-    labUpgrades?: LabyrinthUpgradeLevels | null
+    labUpgrades?: LabyrinthUpgradeLevels | null,
+    shrineLevels?: ShrineLevels | null
   ) => void;
   clearResults: () => void;
 }
@@ -48,7 +51,8 @@ export function useLabyrinth(): UseLabyrinthReturn {
       gameData: GameData,
       monsterLoadoutMap?: Record<string, PlayerConfig>,
       successRate: number = 0.5,
-      labUpgrades: LabyrinthUpgradeLevels | null = null
+      labUpgrades: LabyrinthUpgradeLevels | null = null,
+      shrineLevels: ShrineLevels | null = null
     ) => {
       setIsRunning(true);
       setError(null);
@@ -58,11 +62,13 @@ export function useLabyrinth(): UseLabyrinthReturn {
       // Use setTimeout to allow UI to update before blocking sim
       setTimeout(() => {
         try {
-          // Build crate buffs + permanent labyrinth upgrade buffs.
-          // Seals are intentionally not applied — they have no effect in labyrinth.
+          // Build crate buffs + permanent labyrinth upgrade buffs + guild shrine
+          // combat buffs. Seals are intentionally not applied — they have no
+          // effect in labyrinth.
           const crateBuffs = [
             ...buildCrateBuffs(coffeeCrate, foodCrate),
             ...buildLabyrinthUpgradeBuffs(labUpgrades),
+            ...buildShrineBuffs(shrineLevels, gameData),
           ];
 
           const pb = xpBonuses.playerBonuses[0];

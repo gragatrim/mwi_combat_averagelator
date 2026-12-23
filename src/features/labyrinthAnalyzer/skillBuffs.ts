@@ -2,7 +2,12 @@
 // Skill buff extraction from raw character data — ported from labyrinth_analyzer.py
 // =============================================================================
 
-import type { GameData } from "../../engine/types";
+import type { GameData, BeltAndTalismansConfig } from "../../engine/types";
+import { parseLoadoutTalismans } from "../../data/talismans";
+import {
+  getEnhancementMultiplier,
+  computeBeltTalismanNoncombatStats,
+} from "../../engine/talisman";
 import type { SkillBuffs } from "./types";
 import {
   DEFAULT_CRATE_LEVEL_BOOST,
@@ -229,44 +234,161 @@ function getLabyrinthLoadout(skillName: string, charData: RawCharData): Record<s
   return matches.length === 1 ? matches[0] : null;
 }
 
-/** Compute noncombat equipment buffs from a labyrinth loadout */
-function computeLoadoutEquipmentBuffs(
-  loadout: Record<string, unknown>,
-  skillName: string,
-  gameData: GameData
-): { actionSpeed: number; efficiency: number; gathering: number; enhancingSuccess: number } {
-  const totals = { actionSpeed: 0, efficiency: 0, gathering: 0, enhancingSuccess: 0 };
-  const wearableMap = (loadout.wearableMap ?? {}) as Record<string, string>;
+/** Hypothetical skilling equipment override for a single slot. */
+export interface SkillGearOverrideItem {
+  itemHrid: string;
+  enhancementLevel: number;
+}
 
-  for (const value of Object.values(wearableMap)) {
+/** Map from slot hrid (e.g. "/equipment_types/hands" or "/item_locations/hands") to override item. */
+export type SkillGearOverrides = Record<string, SkillGearOverrideItem | null | undefined>;
+
+/** Build max owned enhancement level per itemHrid from characterItems. */
+function buildMaxOwnedEnhancementMap(charData: RawCharData): Map<string, number> {
+  const maxEnh = new Map<string, number>();
+  const items = charData?.characterItems;
+  if (!Array.isArray(items)) return maxEnh;
+  for (const it of items) {
+    const hrid = it?.itemHrid as string | undefined;
+    const enh = Number(it?.enhancementLevel ?? 0) || 0;
+    if (hrid && enh > (maxEnh.get(hrid) ?? -1)) {
+      maxEnh.set(hrid, enh);
+    }
+  }
+  return maxEnh;
+}
+
+/** Normalize a slot hrid to /item_locations/<slot>. */
+function normalizeWearableSlotKey(slotKey: string): string {
+  if (slotKey.startsWith("/equipment_types/")) {
+    return slotKey.replace("/equipment_types/", "/item_locations/");
+  }
+  return slotKey;
+}
+
+/** Apply noncombat stat key-value map to skill buff totals. */
+function accumulateNoncombatStat(
+  totals: {
+    actionSpeed: number;
+    efficiency: number;
+    gathering: number;
+    enhancingSuccess: number;
+    challengeSuccess: number;
+    challengeDoubleProgress: number;
+  },
+  statName: string,
+  totalValue: number,
+  skillName: string
+): void {
+  if (!totalValue) return;
+  if (statName === `${skillName}ChallengeSuccess` || statName === "skillingChallengeSuccess") {
+    totals.challengeSuccess += totalValue;
+  } else if (
+    statName === `${skillName}ChallengeDoubleProgress` ||
+    statName === "skillingChallengeDoubleProgress"
+  ) {
+    totals.challengeDoubleProgress += totalValue;
+  } else if (statName === `${skillName}Speed` || statName === "skillingSpeed") {
+    totals.actionSpeed += totalValue;
+  } else if (statName === `${skillName}Efficiency` || statName === "skillingEfficiency") {
+    totals.efficiency += totalValue;
+  } else if (statName === "gatheringQuantity" && GATHERING_SKILLS.has(skillName)) {
+    totals.gathering += totalValue;
+  } else if (statName === "enhancingSuccess" && skillName === "enhancing") {
+    totals.enhancingSuccess += totalValue;
+  }
+}
+
+/** Compute noncombat equipment buffs from a labyrinth loadout (with optional slot overrides). */
+function computeLoadoutEquipmentBuffs(
+  loadout: Record<string, unknown> | null,
+  skillName: string,
+  gameData: GameData,
+  maxOwnedEnh: Map<string, number>,
+  characterTalismans: unknown,
+  whatIf?: SkillWhatIfOverrides
+): {
+  actionSpeed: number;
+  efficiency: number;
+  gathering: number;
+  enhancingSuccess: number;
+  challengeSuccess: number;
+  challengeDoubleProgress: number;
+} {
+  const totals = {
+    actionSpeed: 0,
+    efficiency: 0,
+    gathering: 0,
+    enhancingSuccess: 0,
+    challengeSuccess: 0,
+    challengeDoubleProgress: 0,
+  };
+
+  const slots = new Map<string, { itemHrid: string; enhLevel: number }>();
+  const wearableMap = ((loadout?.wearableMap ?? {}) as Record<string, string>);
+  const useExactEnhancement = Boolean(loadout?.useExactEnhancement);
+
+  for (const [slotKey, value] of Object.entries(wearableMap)) {
     if (!value) continue;
     const parts = value.split("::");
     if (parts.length < 4) continue;
     const itemHrid = parts[2];
-    const enhLevel = parseInt(parts[3], 10) || 0;
+    let enhLevel = parseInt(parts[3], 10) || 0;
+    if (!useExactEnhancement) {
+      const ownedMax = maxOwnedEnh.get(itemHrid);
+      if (ownedMax != null && ownedMax > enhLevel) {
+        enhLevel = ownedMax;
+      }
+    }
+    slots.set(normalizeWearableSlotKey(slotKey), { itemHrid, enhLevel });
+  }
 
+  // Apply hypothetical gear overrides (exact enhancement level as configured by user).
+  if (whatIf?.gearOverrides) {
+    for (const [rawSlotKey, overrideItem] of Object.entries(whatIf.gearOverrides)) {
+      if (!overrideItem?.itemHrid) continue;
+      const locKey = normalizeWearableSlotKey(rawSlotKey);
+      slots.set(locKey, {
+        itemHrid: overrideItem.itemHrid,
+        enhLevel: Math.max(0, Math.floor(overrideItem.enhancementLevel || 0)),
+      });
+    }
+  }
+
+  for (const { itemHrid, enhLevel } of slots.values()) {
     const itemDetail = gameData.itemDetailMap[itemHrid];
     if (!itemDetail) continue;
     const equipDetail = itemDetail.equipmentDetail;
     if (!equipDetail) continue;
     const baseStats = equipDetail.noncombatStats ?? {};
     const enhBonuses = equipDetail.noncombatEnhancementBonuses ?? {};
+    const enhMult = getEnhancementMultiplier(gameData, enhLevel);
 
-    for (const [statName, baseValue] of Object.entries(baseStats)) {
-      const totalValue = (baseValue as number) + ((enhBonuses[statName] as number) ?? 0) * enhLevel;
-
-      if (statName === `${skillName}Speed` || statName === "skillingSpeed") {
-        totals.actionSpeed += totalValue;
-      } else if (statName === `${skillName}Efficiency` || statName === "skillingEfficiency") {
-        totals.efficiency += totalValue;
-      } else if (statName === "gatheringQuantity" && GATHERING_SKILLS.has(skillName)) {
-        totals.gathering += totalValue;
-      } else if (statName === "enhancingSuccess" && skillName === "enhancing") {
-        totals.enhancingSuccess += totalValue;
-      }
+    for (const statName of new Set([...Object.keys(baseStats), ...Object.keys(enhBonuses)])) {
+      const totalValue =
+        ((baseStats[statName] as number) ?? 0) +
+        ((enhBonuses[statName] as number) ?? 0) * enhMult;
+      accumulateNoncombatStat(totals, statName, totalValue, skillName);
     }
   }
 
+  // Use the same resolved belt enhancement as the loadout. An explicit
+  // what-if belt replaces both the belt and its socket assignments.
+  const belt = slots.get("/item_locations/belt");
+  let config = whatIf?.beltAndTalismans;
+  if (!config?.beltHrid && belt) {
+    config = {
+      beltHrid: belt.itemHrid,
+      beltEnhancement: belt.enhLevel,
+      talismans: parseLoadoutTalismans(
+        characterTalismans, loadout?.talismanIdMap, "/talisman_types/skilling", gameData
+      ),
+    };
+  }
+  const talismanStats = computeBeltTalismanNoncombatStats(config, gameData, skillName);
+  for (const [stat, value] of Object.entries(talismanStats)) {
+    accumulateNoncombatStat(totals, stat, value, skillName);
+  }
   return totals;
 }
 
@@ -313,12 +435,19 @@ export interface SkillUpgradeOverride {
   skillDoubleProgress?: number;
 }
 
+/** Optional what-if overrides for skilling gear and belt/talismans in lab analysis. */
+export interface SkillWhatIfOverrides {
+  gearOverrides?: SkillGearOverrides;
+  beltAndTalismans?: BeltAndTalismansConfig | null;
+}
+
 /** Aggregate all buffs for a skill */
 export function computeSkillBuffs(
   skillName: string,
   charData: RawCharData,
   gameData: GameData,
-  upgradeOverride?: SkillUpgradeOverride
+  upgradeOverride?: SkillUpgradeOverride,
+  whatIf?: SkillWhatIfOverrides
 ): SkillBuffs {
   const actionType = `/action_types/${skillName}`;
   const buffs: SkillBuffs = {
@@ -340,16 +469,29 @@ export function computeSkillBuffs(
   buffs.srBoost     += 0.005 * sSuccess;
   buffs.dpChance    += 0.01  * sDp;
 
-  // 1. Equipment buffs from labyrinth loadout
+  // 1. Equipment buffs from labyrinth loadout (+ optional hypothetical gear overrides)
   const titleName = skillName.charAt(0).toUpperCase() + skillName.slice(1);
   const loadout = getLabyrinthLoadout(titleName, charData);
-  if (loadout) {
-    const equip = computeLoadoutEquipmentBuffs(loadout, skillName, gameData);
+  const hasGearOverrides =
+    !!whatIf?.gearOverrides &&
+    Object.values(whatIf.gearOverrides).some((v) => !!v?.itemHrid);
+  if (loadout || hasGearOverrides || whatIf?.beltAndTalismans?.beltHrid) {
+    const maxOwnedEnh = buildMaxOwnedEnhancementMap(charData);
+    const equip = computeLoadoutEquipmentBuffs(
+      loadout,
+      skillName,
+      gameData,
+      maxOwnedEnh,
+      charData.characterTalismans,
+      whatIf
+    );
     buffs.efficiency += equip.efficiency;
     buffs.actionSpeed += equip.actionSpeed;
     if (GATHERING_SKILLS.has(skillName)) {
       buffs.dpChance += equip.gathering;
     }
+    buffs.dpChance += equip.challengeDoubleProgress;
+    buffs.srBoost += equip.challengeSuccess;
     if (skillName === "enhancing") {
       buffs.srBoost += equip.enhancingSuccess;
     }

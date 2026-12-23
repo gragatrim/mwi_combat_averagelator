@@ -6,12 +6,35 @@ import CombatUtilities from "./src/engine/combatUtilities";
 import Zone from "./src/engine/zone";
 import DeterministicSimulator from "./src/engine/deterministicSimulator";
 import CombatUnit from "./src/engine/combatUnit";
+import Player from "./src/engine/player";
 import Monster from "./src/engine/monster";
 import Ability from "./src/engine/ability";
 import Equipment from "./src/engine/equipment";
 import Trigger from "./src/engine/trigger";
 
 describe("deterministic parity regressions", () => {
+  it("counts a dungeon death once and measures only the wait until Revive", () => {
+    const data = JSON.parse(readFileSync("public/init_client_data.json", "utf8"));
+    const zone = new Zone("/actions/combat/pirate_cove", 1, data);
+    const fallen = new Player();
+    const caster = new Player();
+    caster.hrid = "healer";
+    const sim = new DeterministicSimulator([fallen, caster], zone, data) as any;
+    sim.enemies = [new CombatUnit()];
+    sim.addNextAttackEvent = () => {};
+    fallen.combatDetails.currentHitpoints = 0;
+    for (const time of [1e9, 2e9, 3e9]) {
+      sim.simulationTime = time;
+      sim.checkEncounterEnd();
+    }
+    const revive = new Ability(data, "/abilities/revive");
+    sim.processAbilityReviveEffect(caster, revive, revive.abilityEffects[0]);
+    expect(fallen.combatDetails.currentHitpoints).toBeGreaterThan(0);
+    expect(sim.simResult.playerStats[fallen.hrid]).toMatchObject({
+      deaths: 1, totalDeadTimeNs: 2e9,
+    });
+  });
+
   it("scales a probabilistic heal before mutating target HP", () => {
     const target = {
       combatDetails: { currentHitpoints: 10, maxHitpoints: 100 },

@@ -7,8 +7,15 @@ import type {
   PlayerConfig,
   GameData,
   TriggerData,
+  TalismanItemConfig,
 } from "../../engine/types";
-import { hridToName } from "../../utils/formatting";
+import {
+  getBeltInfo,
+  getTalismanModifiers,
+  getTalismanLineRawValue,
+  isUnmodeledTalismanModifier,
+  formatTalismanValue,
+} from "../../engine/talisman";
 import ItemSearchSelect, {
   getEquipmentOptionsForSlot,
   getConsumableOptions,
@@ -16,6 +23,7 @@ import ItemSearchSelect, {
   getSpecialAbilityOptions,
 } from "./ItemSearchSelect";
 import TriggerEditor from "./TriggerEditor";
+import CombatTalismanHelp from "./CombatTalismanHelp";
 
 interface PlayerLoadoutProps {
   player: PlayerConfig;
@@ -37,16 +45,12 @@ const SLOT_ORDER: { slotHrid: string; label: string }[] = [
   { slotHrid: "/equipment_types/off_hand", label: "Off Hand" },
   { slotHrid: "/equipment_types/pouch", label: "Pouch" },
   { slotHrid: "/equipment_types/back", label: "Back" },
+  { slotHrid: "/equipment_types/belt", label: "Belt" },
   { slotHrid: "/equipment_types/neck", label: "Neck" },
   { slotHrid: "/equipment_types/earrings", label: "Earrings" },
   { slotHrid: "/equipment_types/ring", label: "Ring" },
   { slotHrid: "/equipment_types/charm", label: "Charm" },
 ];
-
-function getAbilityName(hrid: string, gameData: GameData): string {
-  const ability = gameData.abilityDetailMap[hrid];
-  return ability?.name ?? hridToName(hrid);
-}
 
 export default function PlayerLoadout({
   player,
@@ -80,6 +84,15 @@ export default function PlayerLoadout({
   const drinkOptions = useMemo(() => getConsumableOptions(gameData, "drink"), [gameData]);
   const abilityOptions = useMemo(() => getAbilityOptions(gameData), [gameData]);
   const specialAbilityOptions = useMemo(() => getSpecialAbilityOptions(gameData), [gameData]);
+  const combatTalismanMods = useMemo(
+    () => getTalismanModifiers(gameData, "/talisman_types/combat"),
+    [gameData]
+  );
+  const beltDto = player.equipment["/equipment_types/belt"];
+  const beltInfo = useMemo(
+    () => getBeltInfo(beltDto?.hrid, beltDto?.enhancementLevel ?? 0, gameData),
+    [beltDto?.hrid, beltDto?.enhancementLevel, gameData]
+  );
 
   // Count active house rooms / achievements
   const houseRoomCount = Object.values(player.houseRooms).filter((v) => v > 0).length;
@@ -120,12 +133,17 @@ export default function PlayerLoadout({
     onChange({ ...player, equipment: newEquipment });
   };
 
+  const maxEnhancement = gameData.enhancementLevelTotalBonusMultiplierTable.length - 1;
   const setEnhancementLevel = (slotHrid: string, level: number) => {
     const existing = player.equipment[slotHrid];
     if (!existing) return;
     const newEquipment = { ...player.equipment };
-    newEquipment[slotHrid] = { ...existing, enhancementLevel: Math.max(0, Math.min(25, level)) };
+    newEquipment[slotHrid] = { ...existing, enhancementLevel: Math.max(0, Math.min(maxEnhancement, level)) };
     onChange({ ...player, equipment: newEquipment });
+  };
+
+  const updateCombatTalismans = (nextTalismans: TalismanItemConfig[]) => {
+    onChange({ ...player, talismans: nextTalismans });
   };
 
   const setFood = (index: number, hrid: string) => {
@@ -300,7 +318,7 @@ export default function PlayerLoadout({
                       <input
                         type="number"
                         min={0}
-                        max={25}
+                        max={maxEnhancement}
                         value={enh}
                         onChange={(e) =>
                           setEnhancementLevel(slot.slotHrid, parseInt(e.target.value) || 0)
@@ -315,6 +333,159 @@ export default function PlayerLoadout({
           })}
         </div>
       </div>
+
+      {/* Belt Combat Talismans (shown when a belt is equipped) */}
+      {beltInfo && beltInfo.slots > 0 && combatTalismanMods.length > 0 && (() => {
+        const existing: TalismanItemConfig[] = [
+          ...(player.talismans ?? []).filter((t) => t.typeHrid === "/talisman_types/combat"),
+        ];
+        while (existing.length < beltInfo.slots) {
+          existing.push({ typeHrid: "/talisman_types/combat", lines: [] });
+        }
+        const activeSlots = existing.slice(0, beltInfo.slots);
+        const maxLines = gameData.talismanInfo?.maxModifierCount ?? 4;
+        const powerMult = 1 + beltInfo.talismanPower;
+        const modByHrid = new Map(combatTalismanMods.map((m) => [m.hrid, m]));
+
+        return (
+          <div className="space-y-2 border-t border-gray-700/60 pt-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-medium text-purple-300">
+                Combat Talismans ({beltInfo.slots} slot{beltInfo.slots !== 1 ? "s" : ""})
+              </h3>
+              <span className="text-[10px] text-purple-400">
+                +{(beltInfo.talismanPower * 100).toFixed(1)}% power
+              </span>
+            </div>
+            <CombatTalismanHelp />
+            <div className="space-y-1.5">
+              {activeSlots.map((tal, slotIdx) => (
+                <div
+                  key={slotIdx}
+                  className="bg-gray-900/70 border border-gray-700 rounded p-2 space-y-1"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] text-gray-400">
+                      Talisman #{slotIdx + 1}
+                    </span>
+                    {tal.lines.length < maxLines && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = activeSlots.map((t, i) =>
+                            i === slotIdx
+                              ? {
+                                  ...t,
+                                  lines: [
+                                    ...t.lines,
+                                    {
+                                      modifierHrid: combatTalismanMods[0].hrid,
+                                      grade: 6,
+                                    },
+                                  ],
+                                }
+                              : t
+                          );
+                          updateCombatTalismans(next);
+                        }}
+                        className="text-[10px] text-purple-300 hover:text-purple-200 cursor-pointer"
+                      >
+                        + Add line
+                      </button>
+                    )}
+                  </div>
+                  {tal.lines.map((line, lineIdx) => {
+                    const mod = modByHrid.get(line.modifierHrid);
+                    const effVal = mod
+                      ? getTalismanLineRawValue(mod, line.grade) * powerMult
+                      : 0;
+                    const unmodeled = isUnmodeledTalismanModifier(mod);
+                    return (
+                      <div key={lineIdx} className="flex items-center gap-1">
+                        <select
+                          value={line.modifierHrid}
+                          onChange={(e) => {
+                            const next = activeSlots.map((t, i) =>
+                              i === slotIdx
+                                ? {
+                                    ...t,
+                                    lines: t.lines.map((l, j) =>
+                                      j === lineIdx
+                                        ? { ...l, modifierHrid: e.target.value }
+                                        : l
+                                    ),
+                                  }
+                                : t
+                            );
+                            updateCombatTalismans(next);
+                          }}
+                          className="flex-1 min-w-0 bg-gray-950 text-gray-200 text-[10px] border border-gray-700 rounded px-1 py-0.5"
+                        >
+                          {combatTalismanMods.map((m) => (
+                            <option key={m.hrid} value={m.hrid}>
+                              {isUnmodeledTalismanModifier(m)
+                                ? `${m.name} (unmodeled)`
+                                : m.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={line.grade}
+                          onChange={(e) => {
+                            const g = Number(e.target.value) || 1;
+                            const next = activeSlots.map((t, i) =>
+                              i === slotIdx
+                                ? {
+                                    ...t,
+                                    lines: t.lines.map((l, j) =>
+                                      j === lineIdx ? { ...l, grade: g } : l
+                                    ),
+                                  }
+                                : t
+                            );
+                            updateCombatTalismans(next);
+                          }}
+                          className="w-11 bg-gray-950 text-gray-200 text-[10px] border border-gray-700 rounded px-1 py-0.5"
+                        >
+                          {[1, 2, 3, 4, 5, 6].map((g) => (
+                            <option key={g} value={g}>
+                              G{g}
+                            </option>
+                          ))}
+                        </select>
+                        <span
+                          className={`text-[10px] w-11 text-right tabular-nums shrink-0 ${
+                            unmodeled ? "text-amber-400/70" : "text-purple-300"
+                          }`}
+                        >
+                          {mod ? formatTalismanValue(effVal, mod.isPercent) : "—"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = activeSlots.map((t, i) =>
+                              i === slotIdx
+                                ? {
+                                    ...t,
+                                    lines: t.lines.filter((_, j) => j !== lineIdx),
+                                  }
+                                : t
+                            );
+                            updateCombatTalismans(next);
+                          }}
+                          className="text-gray-500 hover:text-red-400 text-xs px-0.5 cursor-pointer"
+                        >
+                          &times;
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Food */}
       <div>
@@ -463,7 +634,6 @@ export default function PlayerLoadout({
             {player.specialAbility?.hrid && (
               <div className="mt-0.5 ml-1">
                 <TriggerToggle
-                  triggerKey="special"
                   triggerCount={player.specialAbility.triggers.length}
                   isExpanded={expandedTriggers["special"] ?? false}
                   onToggle={() => toggleTrigger("special")}
@@ -514,7 +684,6 @@ export default function PlayerLoadout({
                 {a?.hrid && (
                   <div className="mt-0.5 ml-1">
                     <TriggerToggle
-                      triggerKey={triggerKey}
                       triggerCount={triggerCount}
                       isExpanded={isExpanded}
                       onToggle={() => toggleTrigger(triggerKey)}
@@ -551,12 +720,10 @@ export default function PlayerLoadout({
 
 /** Small reusable toggle button for trigger sections */
 function TriggerToggle({
-  triggerKey,
   triggerCount,
   isExpanded,
   onToggle,
 }: {
-  triggerKey: string;
   triggerCount: number;
   isExpanded: boolean;
   onToggle: () => void;

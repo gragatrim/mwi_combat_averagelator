@@ -234,6 +234,7 @@ class Monster extends CombatUnit {
     }
 
     // Delegate to base class for buff aggregation, derived ratings, etc.
+    this.baseDamageTaken = this.combatDetails.combatStats.damageTaken;
     super.updateCombatDetails();
   }
 }

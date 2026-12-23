@@ -1,3 +1,8 @@
+const FAST_INITIAL_COOLDOWN_ABILITIES = new Set([
+  "critical_aura", "fierce_aura", "guardian_aura", "mystic_aura", "speed_aura",
+  "insanity", "invincible", "promote", "revive",
+].map(name => `/abilities/${name}`));
+
 // =============================================================================
 // CombatUnit - Base combat entity with full stat aggregation
 // =============================================================================
@@ -121,6 +126,13 @@ function createDefaultCombatStats(): CombatStats {
     rangedExperience: 0,
     magicExperience: 0,
     retaliation: 0,
+    finisher: 0,
+    smite: 0,
+    overkill: 0,
+    echo: 0,
+    shatter: 0,
+    fortify: 0,
+    consistency: 0,
   };
 }
 
@@ -154,6 +166,7 @@ function createDefaultCombatDetails(): CombatDetails {
     smashEvasionRating: 11,
     rangedEvasionRating: 11,
     magicEvasionRating: 11,
+    totalOverallResistance: 0,
     totalArmor: 0.2,
     totalWaterResistance: 0.4,
     totalNatureResistance: 0.4,
@@ -194,6 +207,8 @@ class CombatUnit {
   silenceExpireTime: number | null = null;
 
   isOutOfMana: boolean = false;
+  // Respawn and revive clear debuffs but keep passive damage reduction.
+  protected baseDamageTaken = 0;
 
   /**
    * When true, taskDamage is zeroed after every updateCombatDetails() call.
@@ -240,6 +255,8 @@ class CombatUnit {
   dropTable: DropEntry[] = [];
   rareDropTable: DropEntry[] = [];
   abilityManaCosts: Map<string, number> = new Map();
+  /** Carried true damage persists across encounters, separate from gear and buffs. */
+  overkillStored = 0;
 
   // Equipment map (populated by Player subclass)
   equipment: Partial<Record<EquipmentSlotHrid | string, Equipment | null>> | null = null;
@@ -292,6 +309,16 @@ class CombatUnit {
         (this.combatDetails as any)[levelKey] += buff.flatBoost;
       }
     }
+
+    // Max HP/MP buffs (e.g. guild Shrine of Spirit): flat + ratio boosts.
+    // combatStats is re-aggregated from equipment on every call (player), so
+    // the += here does not accumulate across updates.
+    const maxHitpointsBoosts = this.getBuffBoost("/buff_types/max_hitpoints");
+    this.combatDetails.combatStats.maxHitpoints += maxHitpointsBoosts.flatBoost;
+    this.combatDetails.combatStats.maxHitpointsRatio += maxHitpointsBoosts.ratioBoost;
+    const maxManapointsBoosts = this.getBuffBoost("/buff_types/max_manapoints");
+    this.combatDetails.combatStats.maxManapoints += maxManapointsBoosts.flatBoost;
+    this.combatDetails.combatStats.maxManapointsRatio += maxManapointsBoosts.ratioBoost;
 
     // Max HP / MP
     this.combatDetails.maxHitpoints = Math.floor(
@@ -384,8 +411,8 @@ class CombatUnit {
         baseRangedEvasion * boost.ratioBoost;
     }
 
-    // Damage taken from buffs
-    this.combatDetails.combatStats.damageTaken =
+    // Damage taken from buffs (additive to equipment/talisman damageTaken)
+    this.combatDetails.combatStats.damageTaken = this.baseDamageTaken +
       this.getBuffBoost("/buff_types/damage_taken").flatBoost;
 
     // Magic ratings
@@ -488,6 +515,10 @@ class CombatUnit {
       this.combatDetails.totalFireResistance +=
         baseFireResistance * boost.ratioBoost;
     }
+    this.combatDetails.totalOverallResistance = (this.combatDetails.totalArmor +
+      (this.combatDetails.totalWaterResistance + this.combatDetails.totalNatureResistance +
+       this.combatDetails.totalFireResistance) / 3) / 2;
+
 
     // HP regen buffs
     const hpRegenBoosts = this.getBuffBoost("/buff_types/hp_regen");
@@ -693,7 +724,7 @@ class CombatUnit {
     this.silenceExpireTime = null;
     this.isBlinded = false;
     this.blindExpireTime = null;
-    this.combatDetails.combatStats.damageTaken = 0;
+    this.combatDetails.combatStats.damageTaken = this.baseDamageTaken;
   }
 
   // ---------------------------------------------------------------------------
@@ -725,6 +756,7 @@ class CombatUnit {
   // ---------------------------------------------------------------------------
 
   reset(currentTime: number = 0): void {
+    if (currentTime === 0) this.overkillStored = 0;
     this.clearCCs();
 
     // A dungeon wipe resets monsters completely, but players retain active
@@ -765,13 +797,9 @@ class CombatUnit {
           if (haste > 0) {
             cooldownDuration = (cooldownDuration * 100) / (100 + haste);
           }
-          // Deterministic: replace Math.random() with 0.5 (expected value
-          // of Uniform(0,1)).  Original range: [cd*0.5, cd*1.0] into the
-          // past from currentTime → expected midpoint is 0.75*cd ago.
-          ability.lastUsed =
-            currentTime -
-            Math.floor(cooldownDuration * 0.5) +
-            Math.floor(0.5 * cooldownDuration * 0.5);
+          // Mean remaining cooldown: 25% for fast abilities, 50% otherwise.
+          ability.lastUsed = currentTime - Math.floor(cooldownDuration *
+            (FAST_INITIAL_COOLDOWN_ABILITIES.has(ability.hrid) ? 0.75 : 0.5));
         }
       });
   }

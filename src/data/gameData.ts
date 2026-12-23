@@ -74,7 +74,8 @@ export async function loadGameData(customFile?: File): Promise<GameData> {
 
   if (cachedGameData) return cachedGameData;
 
-  const response = await fetch(`${import.meta.env.BASE_URL}init_client_data.json`);
+  // The game version string can stay the same across data patches.
+  const response = await fetch(`${import.meta.env.BASE_URL}init_client_data.json`, { cache: "no-cache" });
   if (!response.ok) {
     throw new GameDataError(
       `Failed to fetch game data: HTTP ${response.status} ${response.statusText}`

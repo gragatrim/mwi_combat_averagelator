@@ -10,8 +10,10 @@ import type { XpBonusSettings } from "./hooks/useSimulation";
 import { defaultPlayerBonus } from "./hooks/useSimulation";
 import { useLabyrinth } from "./hooks/useLabyrinth";
 import { useZoneRanking } from "./hooks/useZoneRanking";
-import type { CrateTier } from "./features/labyrinthSimulator";
+import type { CrateTier, ShrineLevels } from "./features/labyrinthSimulator";
 import type { LabyrinthUpgradeState } from "./data/fullCharacterData";
+import { EMPTY_LAB_WHAT_IF, type LabWhatIfState } from "./features/labWhatIf";
+import { loadLabWhatIf } from "./hooks/usePersistedCharData";
 import Header from "./components/layout/Header";
 import PlayerImport from "./components/player/PlayerImport";
 import PlayerLoadout from "./components/player/PlayerLoadout";
@@ -54,6 +56,10 @@ function App() {
   const [labLoadoutNameMap, setLabLoadoutNameMap] = useState<Record<string, string>>({});
   const [labDefaultLoadoutName, setLabDefaultLoadoutName] = useState("Default");
   const [labRawCharData, setLabRawCharData] = useState<Record<string, unknown> | null>(null);
+  const [labWhatIf, setLabWhatIf] = useState<LabWhatIfState>(
+    () => loadLabWhatIf() ?? EMPTY_LAB_WHAT_IF
+  );
+  const [labUpgrades, setLabUpgrades] = useState<LabyrinthUpgradeState | null>(null);
   const [playerConfigs, setPlayerConfigs] = useState<PlayerConfig[]>([]);
   const [selectedZone, setSelectedZone] = useState("");
   const [selectedDifficulty, setSelectedDifficulty] = useState(0);
@@ -122,12 +128,13 @@ function App() {
       successRate: number,
       loadoutNameMap: Record<string, string>,
       defaultLoadoutName: string,
-      labUpgrades: LabyrinthUpgradeState | null
+      labUpgrades: LabyrinthUpgradeState | null,
+      shrineLevels: ShrineLevels | null
     ) => {
       if (!gameData) return;
       setLabLoadoutNameMap(loadoutNameMap);
       setLabDefaultLoadoutName(defaultLoadoutName);
-      runLabyrinth(defaultConfig, coffeeCrate, foodCrate, labXpBonuses, gameData, monsterLoadoutMap, successRate, labUpgrades);
+      runLabyrinth(defaultConfig, coffeeCrate, foodCrate, labXpBonuses, gameData, monsterLoadoutMap, successRate, labUpgrades, shrineLevels);
     },
     [labXpBonuses, gameData, runLabyrinth]
   );
@@ -211,6 +218,7 @@ function App() {
     <div className="min-h-screen bg-gray-950 text-gray-200">
       <Header
         gameVersion={gameData.gameVersion}
+        versionTimestamp={gameData.versionTimestamp}
         onUploadGameData={uploadCustomData}
       />
 
@@ -343,6 +351,9 @@ function App() {
                   progress={labProgress}
                   xpBonuses={labXpBonuses}
                   onRawCharData={setLabRawCharData}
+                  whatIfState={labWhatIf}
+                  onWhatIfChange={setLabWhatIf}
+                  onLabUpgradesChange={setLabUpgrades}
                 />
 
                 <BonusSettings
@@ -521,6 +532,8 @@ function App() {
                     defaultLoadoutName={labDefaultLoadoutName}
                     rawCharData={labRawCharData}
                     gameData={gameData}
+                    whatIfState={labWhatIf}
+                    labUpgrades={labUpgrades}
                   />
                 )}
 

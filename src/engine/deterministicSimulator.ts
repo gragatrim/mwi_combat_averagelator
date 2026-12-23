@@ -6,7 +6,7 @@
 // Key differences from the stochastic original:
 //   1. All randomness replaced with expected values (via CombatUtilities.processAttack)
 //   2. CC (stun/blind/silence) applied as fractional delays on target's next action
-//   3. Pierce/mayhem/blaze/bloom/ripple handled as expected-value procs
+//   3. Pierce/mayhem/blaze/bloom/ripple/echo handled as expected-value procs
 //   4. OOM bug fixed: auto-attacks still scheduled when out of mana
 //   5. Cycle detection replaces time-limit termination
 //   6. Encounters enumerated from Zone.getAllEncounterCompositions()
@@ -69,6 +69,13 @@ import type Trigger from "./trigger";
 // =============================================================================
 // Configuration
 // =============================================================================
+
+interface CastState {
+  /** Only the first attack roll of a cast can use pre-existing Overkill. */
+  carry: number;
+  originalTargets?: Set<CombatUnit>;
+  echoing: boolean;
+}
 
 export interface DeterministicSimConfig {
   /** Stop after the first encounter (for testing). */
@@ -189,6 +196,9 @@ class DeterministicSimulator {
   private simulationTime: number = 0;
   private enemies: CombatUnit[] | null = null;
   private allPlayersDead: boolean = false;
+  // Dungeon deaths have no scheduled respawn. Measure each interval once,
+  // through Revive, a dungeon reset, or the end of the simulation.
+  private dungeonDeaths = new Map<CombatUnit, { start: number; timeAlive: number }>();
   private enrageBeginTime: number = 0;
   private tempDungeonCount: number = 0;
 
@@ -409,6 +419,7 @@ class DeterministicSimulator {
     }
 
     if (this.zone.isDungeon) {
+      for (const player of this.dungeonDeaths.keys()) this.finishDungeonDeath(player);
       this.simResult.dungeonsCompleted = this.zone.dungeonsCompleted;
       this.simResult.dungeonsFailed = this.zone.dungeonsFailed;
     }
@@ -452,6 +463,7 @@ class DeterministicSimulator {
   // ===========================================================================
 
   private reset(): void {
+    this.dungeonDeaths.clear();
     this.tempDungeonCount = 0;
     this.simulationTime = 0;
     this.eventQueue.clear();
@@ -608,6 +620,7 @@ class DeterministicSimulator {
 
   private processCombatStartEvent(event: CombatStartEvent): void {
     for (let i = 0; i < this.players.length; i++) {
+      this.finishDungeonDeath(this.players[i]);
       if (event.time === 0) {
         this.players[i].generatePermanentBuffs();
       }
@@ -709,6 +722,7 @@ class DeterministicSimulator {
 
         // Reset players to full HP/MP for the new dungeon
         for (const player of this.players) {
+          this.finishDungeonDeath(player);
           player.combatDetails.currentHitpoints =
             player.combatDetails.maxHitpoints;
           player.combatDetails.currentManapoints =
@@ -950,6 +964,92 @@ class DeterministicSimulator {
       this.addNextAttackEvent(unit);
     }
   }
+
+  /** Resolve one direct roll. Only the caller knows whether this target can
+   * receive a prior kill's Overkill. Reflections and DoT bypass this path. */
+  private applyDirectAttack(
+    source: CombatUnit,
+    target: CombatUnit,
+    effect: AbilityEffect | null,
+    probability: number,
+    carry = 0,
+    parryCounter = false
+  ): { result: AttackResult; actualDamage: number; bankOnHit: number } {
+    const fortify = target.combatDetails.combatStats.fortify;
+    if (fortify) {
+      // An attack can tie the expiration event in the queue.
+      const buff = target.combatBuffs["/buff_uniques/fortify_armor"];
+      if (buff && buff.startTime + buff.duration <= this.simulationTime) {
+        target.removeExpiredBuffs(this.simulationTime);
+      }
+    }
+    const result = CombatUtilities.processAttack(source, target, effect, carry);
+    if (fortify && !parryCounter && probability > 0 && source.isPlayer !== target.isPlayer) {
+      this.applyFortify(target, probability);
+    }
+    this.applyExpose(source, target);
+
+    const damage = result.damageDone * probability;
+    const actualDamage = Math.min(damage, target.combatDetails.currentHitpoints);
+    target.combatDetails.currentHitpoints -= actualDamage;
+    let bankOnHit = 0;
+    const overkill = source.combatDetails.combatStats.overkill;
+    if (overkill > 0) {
+      // A miss retains the store. Only the landed fraction of this roll
+      // consumes it. A kill can bank at most the hit's own post-mitigation
+      // damage, even if the incoming store alone would have killed.
+      const landed = result.hitChance * probability;
+      const spent = carry * landed;
+      const excess = Math.max(0, Math.min(damage - actualDamage, damage - spent));
+      const gained = Math.floor(overkill * excess);
+      source.overkillStored = Math.max(0, source.overkillStored - spent) + gained;
+      // A subsequent auto pierce is conditional on this hit having landed.
+      if (landed > 0) bankOnHit = gained / landed;
+    }
+
+    this.simResult.addDamageDealt(source.isPlayer ? source.hrid : "enemy", actualDamage);
+    if (target.isPlayer) {
+      this.simResult.addDamageTaken(target.hrid, actualDamage);
+    } else {
+      this.encounterPreClampDamage += damage;
+      this.encounterPostClampDamage += actualDamage;
+      if (source.isPlayer) this.simResult.addPreClampDamageDealt(source.hrid, damage);
+    }
+    this.applyReflections(source, target, result, probability);
+    return { result, actualDamage, bankOnHit };
+  }
+
+  /** Enemy attacks, even misses, add a stack AFTER the roll. The four
+   * ratio buffs share one expiry. Refresh all of them even at three stacks. */
+  private applyFortify(target: CombatUnit, probability: number): void {
+    const duration = 5 * ONE_SECOND;
+    const value = target.combatDetails.combatStats.fortify;
+    const active = target.combatBuffs["/buff_uniques/fortify_armor"];
+    const ratioBoost = Math.min(3 * value, (active?.ratioBoost ?? 0) + value * probability);
+    const stats = ["armor", "water_resistance", "nature_resistance", "fire_resistance"];
+    target.addBuffs(stats.map(stat => new Buff({
+      uniqueHrid: `/buff_uniques/fortify_${stat}`, typeHrid: `/buff_types/${stat}`,
+      ratioBoost, ratioBoostLevelBonus: 0, flatBoost: 0, flatBoostLevelBonus: 0,
+      startTime: 0, duration,
+    })), this.simulationTime);
+    this.eventQueue.addEvent(new CheckBuffExpirationEvent(this.simulationTime + duration, target));
+  }
+
+  /** Reflected damage belongs to the defender and cannot trigger Overkill. */
+  private applyReflections(
+    attacker: CombatUnit, defender: CombatUnit, result: AttackResult, scale: number
+  ): void {
+    const reflected = (result.thornDamageDone + result.retaliationDamageDone) * scale;
+    if (!(reflected > 0)) return;
+    const actual = Math.min(reflected, attacker.combatDetails.currentHitpoints);
+    attacker.combatDetails.currentHitpoints -= actual;
+    if (defender.isPlayer) {
+      this.simResult.addDamageDealt(defender.hrid, actual);
+      this.simResult.addPreClampDamageDealt(defender.hrid, reflected);
+    }
+    if (attacker.isPlayer) this.simResult.addDamageTaken(attacker.hrid, actual);
+  }
+
   // ===========================================================================
   // Auto Attack (DETERMINISTIC)
   // ===========================================================================
@@ -984,37 +1084,10 @@ class DeterministicSimulator {
     // the original attacker instead). Expected parry probability = avg(parry_i).
     const parryChance = CombatUtilities.expectedParryChance(targets);
 
-    // Compute the attack result
-    const attackResult = CombatUtilities.processAttack(source, target);
-
-    // Scale damage by (1 - parryChance) since parry negates the attack
-    const effectiveDamage = attackResult.damageDone * (1 - parryChance);
-
-    // Apply damage to target
-    const actualDamage = Math.min(
-      effectiveDamage,
-      target.combatDetails.currentHitpoints
+    const initialCarry = source.overkillStored;
+    const { result: attackResult, bankOnHit } = this.applyDirectAttack(
+      source, target, null, 1 - parryChance, initialCarry
     );
-    target.combatDetails.currentHitpoints -= actualDamage;
-
-    this.simResult.addDamageDealt(
-      source.isPlayer ? source.hrid : "enemy",
-      actualDamage
-    );
-
-    // Track damage taken by player
-    if (target.isPlayer) {
-      this.simResult.addDamageTaken(target.hrid, actualDamage);
-    }
-
-    // Overkill tracking for monsters
-    if (!target.isPlayer) {
-      this.encounterPreClampDamage += effectiveDamage;
-      this.encounterPostClampDamage += actualDamage;
-      if (source.isPlayer) {
-        this.simResult.addPreClampDamageDealt(source.hrid, effectiveDamage);
-      }
-    }
 
     // Parry counter-damage: when parry triggers, the parrying unit attacks the
     // original attacker. Expected counter-damage per parry unit i =
@@ -1031,21 +1104,7 @@ class DeterministicSimulator {
         for (const parryUnit of aliveParryUnits) {
           const unitParryChance =
             parryUnit.combatDetails.combatStats.parry / numParryUnits;
-          const counterResult = CombatUtilities.processAttack(
-            parryUnit,
-            source
-          );
-          const counterDamage = Math.min(
-            counterResult.damageDone * unitParryChance,
-            source.combatDetails.currentHitpoints
-          );
-          if (counterDamage > 0) {
-            source.combatDetails.currentHitpoints -= counterDamage;
-            this.simResult.addDamageDealt(
-              parryUnit.isPlayer ? parryUnit.hrid : "enemy",
-              counterDamage
-            );
-          }
+          this.applyDirectAttack(parryUnit, source, null, unitParryChance, 0, true);
         }
       }
     }
@@ -1066,33 +1125,11 @@ class DeterministicSimulator {
         // probability of reaching it is the Mayhem proc times the misses of
         // all preceding attempts; processAttack already includes this
         // retry's hit probability in damageDone.
-        const retryResult = CombatUtilities.processAttack(source, otherTarget);
-        const mayhemDamage =
-          retryResult.damageDone * retryMult * (1 - parryChance);
-        const actualMayhemDamage = Math.min(
-          mayhemDamage,
-          otherTarget.combatDetails.currentHitpoints
+        // Mayhem reaches this target only if all earlier rolls missed,
+        // so the full original store is still available on this branch.
+        const { result: retryResult } = this.applyDirectAttack(
+          source, otherTarget, null, retryMult * (1 - parryChance), initialCarry
         );
-        otherTarget.combatDetails.currentHitpoints -= actualMayhemDamage;
-
-        this.simResult.addDamageDealt(
-          source.isPlayer ? source.hrid : "enemy",
-          actualMayhemDamage
-        );
-
-        // Track damage taken by player
-        if (otherTarget.isPlayer) {
-          this.simResult.addDamageTaken(otherTarget.hrid, actualMayhemDamage);
-        }
-
-        // Overkill tracking for monsters
-        if (!otherTarget.isPlayer) {
-          this.encounterPreClampDamage += mayhemDamage;
-          this.encounterPostClampDamage += actualMayhemDamage;
-          if (source.isPlayer) {
-            this.simResult.addPreClampDamageDealt(source.hrid, mayhemDamage);
-          }
-        }
 
         if (otherTarget.combatDetails.currentHitpoints <= 0) {
           otherTarget.combatDetails.currentHitpoints = 0;
@@ -1107,44 +1144,21 @@ class DeterministicSimulator {
     // attack calculation (its evasion and mitigation may differ).
     const pierceChance = source.combatDetails.combatStats.pierce;
     if (pierceChance > 0 && aliveTargets.length > 1) {
-      let pierceMult = attackResult.hitChance * pierceChance;
+      let pierceMult = attackResult.hitChance * pierceChance * (1 - parryChance);
+      let pierceCarry = bankOnHit;
       for (const nextTarget of aliveTargets) {
-        if (nextTarget === target) continue;
+        if (nextTarget === target || nextTarget.combatDetails.currentHitpoints <= 0) continue;
         if (pierceMult <= 0.001) break;
 
-        const pierceResult = CombatUtilities.processAttack(source, nextTarget);
-        const pierceDamage = pierceResult.damageDone * pierceMult;
-        const actualPierceDamage = Math.min(
-          pierceDamage,
-          nextTarget.combatDetails.currentHitpoints
-        );
-        nextTarget.combatDetails.currentHitpoints -= actualPierceDamage;
-
-        this.simResult.addDamageDealt(
-          source.isPlayer ? source.hrid : "enemy",
-          actualPierceDamage
-        );
-
-        // Track damage taken by player
-        if (nextTarget.isPlayer) {
-          this.simResult.addDamageTaken(nextTarget.hrid, actualPierceDamage);
-        }
-
-        // Overkill tracking for monsters
-        if (!nextTarget.isPlayer) {
-          this.encounterPreClampDamage += pierceDamage;
-          this.encounterPostClampDamage += actualPierceDamage;
-          if (source.isPlayer) {
-            this.simResult.addPreClampDamageDealt(source.hrid, pierceDamage);
-          }
-        }
+        const pierce = this.applyDirectAttack(source, nextTarget, null, pierceMult, pierceCarry);
+        pierceCarry = pierce.bankOnHit;
 
         if (nextTarget.combatDetails.currentHitpoints <= 0) {
           nextTarget.combatDetails.currentHitpoints = 0;
           this.eventQueue.clearEventsForUnit(nextTarget);
         }
 
-        pierceMult *= pierceResult.hitChance * pierceChance;
+        pierceMult *= pierce.result.hitChance * pierceChance;
       }
     }
 
@@ -1159,24 +1173,6 @@ class DeterministicSimulator {
     // Mana leech
     if (attackResult.manaLeechGained > 0) {
       source.addManapoints(attackResult.manaLeechGained * (1 - parryChance));
-    }
-
-    // Thorns (applied regardless of hit/miss in original)
-    if (attackResult.thornDamageDone > 0) {
-      const thornDamage = Math.min(
-        attackResult.thornDamageDone,
-        source.combatDetails.currentHitpoints
-      );
-      source.combatDetails.currentHitpoints -= thornDamage;
-    }
-
-    // Retaliation
-    if (attackResult.retaliationDamageDone > 0) {
-      const retDamage = Math.min(
-        attackResult.retaliationDamageDone,
-        source.combatDetails.currentHitpoints
-      );
-      source.combatDetails.currentHitpoints -= retDamage;
     }
 
     // CC as fractional delays (separated by type, with interruption penalty)
@@ -1205,16 +1201,12 @@ class DeterministicSimulator {
       this.eventQueue.clearEventsForUnit(target);
     }
 
-    if (
-      source.combatDetails.currentHitpoints <= 0 &&
-      (attackResult.thornDamageDone > 0 ||
-        attackResult.retaliationDamageDone > 0)
-    ) {
+    if (source.combatDetails.currentHitpoints <= 0) {
       source.combatDetails.currentHitpoints = 0;
       this.eventQueue.clearEventsForUnit(source);
     }
 
-    if (!this.checkEncounterEnd()) {
+    if (!this.checkEncounterEnd() && source.combatDetails.currentHitpoints > 0) {
       this.addNextAttackEvent(source);
     }
   }
@@ -1252,47 +1244,27 @@ class DeterministicSimulator {
       cooldownDuration = (cooldownDuration * 100) / (100 + haste);
     }
 
-    // Build list of abilities to process (main + blaze/bloom procs)
-    const todoAbilities: Ability[] = [ability];
+    const { echo, blaze, bloom } = source.combatDetails.combatStats;
+    const echoChance = Math.min(1, echo);
+    const echoTargets = echoChance > 0 ? new Set<CombatUnit>() : undefined;
+    const cast: CastState = { carry: source.overkillStored, echoing: false };
 
-    // Blaze: deterministic proc
-    const blazeChance = source.combatDetails.combatStats.blaze;
-    if (blazeChance > 0) {
-      // Instead of randomly triggering, we scale blaze damage by blazeChance below
-      // We still create the ability so effects are processed, but damage is scaled
-      todoAbilities.push(new Ability(this.gameData, "blaze"));
-    }
+    // Keep each proc's probability with it, independent of which others fired.
+    const effectsToRun = [{ ability, procScale: 1 }];
+    if (blaze > 0) effectsToRun.push({ ability: new Ability(this.gameData, "blaze"), procScale: blaze });
+    if (bloom > 0) effectsToRun.push({ ability: new Ability(this.gameData, "bloom"), procScale: bloom });
 
-    // Bloom: deterministic proc
-    const bloomChance = source.combatDetails.combatStats.bloom;
-    if (bloomChance > 0) {
-      todoAbilities.push(new Ability(this.gameData, "bloom"));
-    }
-
-    for (let abilIdx = 0; abilIdx < todoAbilities.length; abilIdx++) {
-      const todoAbility = todoAbilities[abilIdx];
-      // Determine proc scaling: main ability = 1.0, blaze/bloom = their chance
-      let procScale = 1.0;
-      if (abilIdx === 1 && blazeChance > 0) {
-        procScale = blazeChance;
-      } else if (abilIdx === 2 || (abilIdx === 1 && blazeChance <= 0)) {
-        // bloom is 2nd if blaze exists, 1st otherwise
-        if (todoAbility.hrid === "/abilities/bloom") {
-          procScale = bloomChance;
-        }
-      }
-
+    for (const { ability: todoAbility, procScale } of effectsToRun) {
+      cast.originalTargets = todoAbility === ability ? echoTargets : undefined;
+      let totalDamageDealt = 0;
       for (const abilityEffect of todoAbility.abilityEffects) {
         switch (abilityEffect.effectType) {
           case "/ability_effect_types/buff":
-            this.processAbilityBuffEffect(source, todoAbility, abilityEffect);
+            this.processAbilityBuffEffect(source, todoAbility, abilityEffect, totalDamageDealt);
             break;
           case "/ability_effect_types/damage":
-            this.processAbilityDamageEffect(
-              source,
-              todoAbility,
-              abilityEffect,
-              procScale
+            totalDamageDealt += this.processAbilityDamageEffect(
+              source, todoAbility, abilityEffect, procScale, cast
             );
             break;
           case "/ability_effect_types/heal":
@@ -1317,6 +1289,36 @@ class DeterministicSimulator {
           default:
             // Unknown effect type - skip
             break;
+        }
+      }
+    }
+
+    // Echo is a single repeat of the cast, after Blaze/Bloom. Recompute
+    // half-strength rolls, then weight by the chance of the repeat. Never
+    // spend another action, mana, or Overkill, or duplicate the cast's riders.
+    if (echoChance > 0 && source.combatDetails.currentHitpoints > 0) {
+      cast.echoing = true;
+      cast.originalTargets = echoTargets;
+      cast.carry = 0;
+      for (const effect of ability.abilityEffects) {
+        const isDamage = effect.effectType === "/ability_effect_types/damage";
+        if (!isDamage && effect.effectType !== "/ability_effect_types/heal") continue;
+        const half: AbilityEffect = {
+          ...effect,
+          damageFlat: effect.damageFlat / 2,
+          damageRatio: effect.damageRatio / 2,
+          armorDamageRatio: effect.armorDamageRatio / 2,
+          overallResistanceDamageRatio: (effect.overallResistanceDamageRatio ?? 0) / 2,
+          buffs: null,
+          damageOverTimeRatio: 0,
+          stunChance: 0,
+          blindChance: 0,
+          silenceChance: 0,
+        };
+        if (isDamage) {
+          this.processAbilityDamageEffect(source, ability, half, echoChance, cast);
+        } else {
+          this.processAbilityHealEffect(source, ability, half, echoChance);
         }
       }
     }
@@ -1765,6 +1767,13 @@ class DeterministicSimulator {
   // Check Encounter End
   // ===========================================================================
 
+  private finishDungeonDeath(player: CombatUnit): void {
+    const death = this.dungeonDeaths.get(player);
+    if (!death) return;
+    this.simResult.addDeath(player.hrid, death.timeAlive, this.simulationTime - death.start);
+    this.dungeonDeaths.delete(player);
+  }
+
   private checkEncounterEnd(): boolean {
     // Calculate experience rate for dead enemies
     if (this.enemies) {
@@ -1889,27 +1898,18 @@ class DeterministicSimulator {
 
     // Handle player deaths
     for (const player of this.players) {
-      if (
-        player.combatDetails.currentHitpoints <= 0 &&
-        !this.eventQueue.containsEventOfTypeAndHrid(
-          CombatEventType.PlayerRespawn,
-          player.hrid
-        )
-      ) {
-        // Track the death in SimResult
-        this.simResult.addDeath(
-          player.hrid,
-          this.simulationTime - this.encounterStartTime,
-          PLAYER_RESPAWN_INTERVAL
-        );
-
-        if (!this.zone.isDungeon) {
-          const playerRespawnEvent = new PlayerRespawnEvent(
-            this.simulationTime + PLAYER_RESPAWN_INTERVAL,
-            player.hrid
-          );
-          this.eventQueue.addEvent(playerRespawnEvent);
+      if (player.combatDetails.currentHitpoints > 0) continue;
+      const timeAlive = this.simulationTime - this.encounterStartTime;
+      if (this.zone.isDungeon) {
+        if (!this.dungeonDeaths.has(player)) {
+          this.dungeonDeaths.set(player, { start: this.simulationTime, timeAlive });
         }
+      } else if (!this.eventQueue.containsEventOfTypeAndHrid(CombatEventType.PlayerRespawn, player.hrid)) {
+        this.simResult.addDeath(player.hrid, timeAlive, PLAYER_RESPAWN_INTERVAL);
+        this.eventQueue.addEvent(new PlayerRespawnEvent(
+          this.simulationTime + PLAYER_RESPAWN_INTERVAL,
+          player.hrid,
+        ));
       }
     }
 
@@ -2313,10 +2313,31 @@ class DeterministicSimulator {
   // Ability Effect Handlers
   // ===========================================================================
 
+  private applyExpose(source: CombatUnit, target: CombatUnit): void {
+    if (source.isPlayer === target.isPlayer) return;
+    let shred = 0;
+    for (const buff of Object.values(target.combatBuffs ?? {})) {
+      if (buff.typeHrid !== "/buff_types/expose" ||
+          buff.startTime + buff.duration <= this.simulationTime) continue;
+      const raw = buff.ratioBoost * Math.max(0, target.combatDetails.totalOverallResistance) / 100;
+      shred += (buff.ratioBoostCap ?? 0) > 0 ? Math.min(buff.ratioBoostCap!, raw) : raw;
+    }
+    if (shred <= 0) return;
+    for (const stat of ["armor", "water_resistance", "nature_resistance", "fire_resistance"]) {
+      source.addBuff(new Buff({
+        uniqueHrid: `/buff_uniques/provoke_expose_${stat}`, typeHrid: `/buff_types/${stat}`,
+        ratioBoost: -shred, ratioBoostLevelBonus: 0, flatBoost: 0,
+        flatBoostLevelBonus: 0, startTime: 0, duration: 6e9,
+      }), this.simulationTime);
+    }
+    this.eventQueue.addEvent(new CheckBuffExpirationEvent(this.simulationTime + 6e9, source));
+  }
+
   private processAbilityBuffEffect(
     source: CombatUnit,
     ability: Ability,
-    abilityEffect: AbilityEffect
+    abilityEffect: AbilityEffect,
+    totalDamageDealt: number = 0
   ): void {
     if (abilityEffect.targetType === "allAllies") {
       const targets: CombatUnit[] = source.isPlayer
@@ -2367,7 +2388,13 @@ class DeterministicSimulator {
     }
 
     for (const buff of abilityEffect.buffs ?? []) {
-      source.addBuff(buff as unknown as Buff, this.simulationTime);
+      if (buff.isPerDamageDealt && totalDamageDealt <= 0) continue;
+      const appliedBuff = buff.isPerDamageDealt ? new Buff({
+        ...buff, ratioBoost: buff.ratioBoost * totalDamageDealt,
+        flatBoost: buff.flatBoost * totalDamageDealt,
+        ratioBoostLevelBonus: 0, flatBoostLevelBonus: 0,
+      }) : buff as Buff;
+      source.addBuff(appliedBuff, this.simulationTime);
       const checkBuffExpirationEvent = new CheckBuffExpirationEvent(
         this.simulationTime + buff.duration,
         source
@@ -2380,8 +2407,10 @@ class DeterministicSimulator {
     source: CombatUnit,
     ability: Ability,
     abilityEffect: AbilityEffect,
-    procScale: number = 1.0
-  ): void {
+    procScale: number,
+    cast: CastState
+  ): number {
+    let totalDamageDealt = 0;
     let targets: CombatUnit[];
     switch (abilityEffect.targetType) {
       case "enemy":
@@ -2391,15 +2420,15 @@ class DeterministicSimulator {
           : [...this.players];
         break;
       default:
-        return;
+        return 0;
     }
 
-    if (targets.length === 0) return;
+    if (targets.length === 0) return 0;
 
     const aliveTargets = targets.filter(
       (unit) => unit && unit.combatDetails.currentHitpoints > 0
     );
-    if (aliveTargets.length === 0) return;
+    if (aliveTargets.length === 0) return 0;
 
     // Deterministic parry for abilities: compute once
     const parryChance = CombatUtilities.expectedParryChance(targets);
@@ -2421,42 +2450,18 @@ class DeterministicSimulator {
     }
 
     for (const target of processedTargets) {
-      const attackResult = CombatUtilities.processAttack(
-        source,
-        target,
-        abilityEffect
-      );
-
-      // Scale by proc rate (for blaze/bloom procs)
-      const scaledDamage = attackResult.damageDone * procScale;
-
-      // Scale by (1 - parryChance) for parry mitigation
-      const effectiveDamage = scaledDamage * (1 - parryChance);
-      const actualDamage = Math.min(
-        effectiveDamage,
-        target.combatDetails.currentHitpoints
-      );
-      target.combatDetails.currentHitpoints -= actualDamage;
-
-      // Track damage dealt
-      this.simResult.addDamageDealt(
-        source.isPlayer ? source.hrid : "enemy",
-        actualDamage
-      );
-
-      // Track damage taken by player
-      if (target.isPlayer) {
-        this.simResult.addDamageTaken(target.hrid, actualDamage);
+      if (cast.echoing) {
+        if (!cast.originalTargets?.has(target)) continue;
+      } else {
+        cast.originalTargets?.add(target);
       }
-
-      // Overkill tracking for monsters
-      if (!target.isPlayer) {
-        this.encounterPreClampDamage += effectiveDamage;
-        this.encounterPostClampDamage += actualDamage;
-        if (source.isPlayer) {
-          this.simResult.addPreClampDamageDealt(source.hrid, effectiveDamage);
-        }
-      }
+      const { result: attackResult, actualDamage } = this.applyDirectAttack(
+        source, target, abilityEffect, procScale * (1 - parryChance), cast.carry
+      );
+      // Even a miss precludes spending on another target, but the unspent
+      // store stays on the player for their next action.
+      cast.carry = 0;
+      totalDamageDealt += actualDamage;
 
       // HP drain
       if (attackResult.hpDrained > 0) {
@@ -2534,24 +2539,6 @@ class DeterministicSimulator {
       // Weaken (deterministic)
       this.applyWeaken(source, target, attackResult, procScale);
 
-      // Thorns
-      if (attackResult.thornDamageDone > 0) {
-        const thornDamage = Math.min(
-          attackResult.thornDamageDone * procScale,
-          source.combatDetails.currentHitpoints
-        );
-        source.combatDetails.currentHitpoints -= thornDamage;
-      }
-
-      // Retaliation
-      if (attackResult.retaliationDamageDone > 0) {
-        const retDamage = Math.min(
-          attackResult.retaliationDamageDone * procScale,
-          source.combatDetails.currentHitpoints
-        );
-        source.combatDetails.currentHitpoints -= retDamage;
-      }
-
       // Pierce for abilities
       if (
         abilityEffect.pierceChance > 0 &&
@@ -2563,37 +2550,15 @@ class DeterministicSimulator {
           if (nextTarget.combatDetails.currentHitpoints <= 0) continue;
           if (pierceMult <= 0.001) break;
 
-          const pierceResult = CombatUtilities.processAttack(
-            source,
-            nextTarget,
-            abilityEffect
-          );
-          const pierceDamage =
-            pierceResult.damageDone * pierceMult * procScale * (1 - parryChance);
-          const actualPierceDamage = Math.min(
-            pierceDamage,
-            nextTarget.combatDetails.currentHitpoints
-          );
-          nextTarget.combatDetails.currentHitpoints -= actualPierceDamage;
-
-          this.simResult.addDamageDealt(
-            source.isPlayer ? source.hrid : "enemy",
-            actualPierceDamage
-          );
-
-          // Track damage taken by player
-          if (nextTarget.isPlayer) {
-            this.simResult.addDamageTaken(nextTarget.hrid, actualPierceDamage);
+          if (cast.echoing) {
+            if (!cast.originalTargets?.has(nextTarget)) break;
+          } else {
+            cast.originalTargets?.add(nextTarget);
           }
-
-          // Overkill tracking for monsters
-          if (!nextTarget.isPlayer) {
-            this.encounterPreClampDamage += pierceDamage;
-            this.encounterPostClampDamage += actualPierceDamage;
-            if (source.isPlayer) {
-              this.simResult.addPreClampDamageDealt(source.hrid, pierceDamage);
-            }
-          }
+          const pierce = this.applyDirectAttack(
+            source, nextTarget, abilityEffect, pierceMult * procScale * (1 - parryChance)
+          );
+          totalDamageDealt += pierce.actualDamage;
 
           if (nextTarget.combatDetails.currentHitpoints <= 0) {
             nextTarget.combatDetails.currentHitpoints = 0;
@@ -2602,7 +2567,7 @@ class DeterministicSimulator {
 
           // Reaching the following target requires this chained attack to
           // hit and pierce. Its hit chance is target-specific.
-          pierceMult *= pierceResult.hitChance * abilityEffect.pierceChance;
+          pierceMult *= pierce.result.hitChance * abilityEffect.pierceChance;
         }
       }
 
@@ -2612,6 +2577,7 @@ class DeterministicSimulator {
         this.eventQueue.clearEventsForUnit(target);
       }
     }
+    return totalDamageDealt;
   }
 
   private processAbilityHealEffect(
@@ -2729,6 +2695,7 @@ class DeterministicSimulator {
         abilityEffect,
         reviveTarget
       );
+      this.finishDungeonDeath(reviveTarget);
       this.simResult.addHealingReceived(
         reviveTarget.hrid,
         ability.hrid,

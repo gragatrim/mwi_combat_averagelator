@@ -111,6 +111,6 @@ export function calcEnhancingRoomProb(
 export function estimateSuccessRate(effLevel: number, roomLevel: number, srBoost: number = 0): number {
   const diff = effLevel - roomLevel;
   const levelBonus = diff >= 0 ? diff * 0.005 : diff * 0.01;
-  const sr = 0.80 * (1 + levelBonus + srBoost);
+  const sr = 0.70 * (1 + levelBonus + srBoost);
   return Math.max(0, Math.min(1, sr));
 }

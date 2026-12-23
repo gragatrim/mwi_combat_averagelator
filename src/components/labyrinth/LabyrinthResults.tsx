@@ -2,13 +2,19 @@
 // LabyrinthResults - Results table + floor analysis for labyrinth simulations
 // =============================================================================
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import type { GameData } from "../../engine/types";
 import type { LabyrinthResult } from "../../features/labyrinthSimulator";
+import type { LabyrinthUpgradeState } from "../../data/fullCharacterData";
 import { computeAdjustedLevel, DEFAULT_LEVEL_CV } from "../../features/labyrinthSimulator";
 import { hridToName, formatDuration, nsToSeconds } from "../../utils/formatting";
 import { generateAnalysis, type AnalysisResult } from "../../features/labyrinthAnalyzer";
 import { labMonsterOrderByHrid } from "../../features/labyrinthAnalyzer/constants";
+import {
+  toSkillGearOverrides,
+  countActiveWhatIf,
+  type LabWhatIfState,
+} from "../../features/labWhatIf";
 import LabyrinthAnalysis from "./analysis/LabyrinthAnalysis";
 
 type Tab = "maxLevels" | "analysis";
@@ -21,6 +27,10 @@ interface LabyrinthResultsProps {
   rawCharData: Record<string, unknown> | null;
   /** Game data needed for floor analysis */
   gameData: GameData;
+  /** Optional what-if patch gear & talismans applied to skilling floor analysis */
+  whatIfState?: LabWhatIfState;
+  /** Optional lab upgrade levels from UI */
+  labUpgrades?: LabyrinthUpgradeState | null;
 }
 
 export default function LabyrinthResults({
@@ -29,6 +39,8 @@ export default function LabyrinthResults({
   defaultLoadoutName,
   rawCharData,
   gameData,
+  whatIfState,
+  labUpgrades,
 }: LabyrinthResultsProps) {
   const [activeTab, setActiveTab] = useState<Tab>("maxLevels");
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
@@ -40,6 +52,14 @@ export default function LabyrinthResults({
   );
   const totalLevels = sortedResults.reduce((s, r) => s + r.maxLevel, 0);
 
+  const buildAnalysisOptions = useCallback(() => {
+    return {
+      labUpgrades: labUpgrades ?? null,
+      skillGearOverrides: whatIfState ? toSkillGearOverrides(whatIfState) : undefined,
+      beltAndTalismans: whatIfState?.beltAndTalismans ?? null,
+    };
+  }, [labUpgrades, whatIfState]);
+
   const handleGenerateAnalysis = useCallback(() => {
     if (!rawCharData) return;
     setIsAnalyzing(true);
@@ -48,7 +68,12 @@ export default function LabyrinthResults({
     // Use setTimeout to allow UI to update
     setTimeout(() => {
       try {
-        const result = generateAnalysis(rawCharData, results, gameData);
+        const result = generateAnalysis(
+          rawCharData,
+          results,
+          gameData,
+          buildAnalysisOptions()
+        );
         setAnalysis(result);
         setActiveTab("analysis");
       } catch (e) {
@@ -57,7 +82,26 @@ export default function LabyrinthResults({
         setIsAnalyzing(false);
       }
     }, 10);
-  }, [rawCharData, results, gameData]);
+  }, [rawCharData, results, gameData, buildAnalysisOptions]);
+
+  // Live-refresh Floor Analysis when what-if gear, talismans, or upgrades change
+  useEffect(() => {
+    if (!analysis || !rawCharData) return;
+    try {
+      const updated = generateAnalysis(
+        rawCharData,
+        results,
+        gameData,
+        buildAnalysisOptions()
+      );
+      setAnalysis(updated);
+    } catch {
+      // ignore transient error during live edit
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [whatIfState, labUpgrades, results, rawCharData, gameData]);
+
+  const activeWhatIfCount = whatIfState ? countActiveWhatIf(whatIfState) : 0;
 
   return (
     <div className="space-y-3">
@@ -115,6 +159,14 @@ export default function LabyrinthResults({
           <span className="text-xs text-blue-400 font-semibold">
             Total: {totalLevels}
           </span>
+          {activeWhatIfCount > 0 && (
+            <span
+              className="text-[10px] bg-purple-900/50 text-purple-300 border border-purple-700/60 px-1.5 py-0.5 rounded"
+              title="Gear or talisman overrides active"
+            >
+              What-If ({activeWhatIfCount})
+            </span>
+          )}
         </div>
       </div>
 

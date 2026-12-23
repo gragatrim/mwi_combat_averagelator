@@ -6,10 +6,11 @@ import { useRef } from "react";
 
 interface HeaderProps {
   gameVersion?: string;
+  versionTimestamp?: string;
   onUploadGameData?: (file: File) => void;
 }
 
-export default function Header({ gameVersion, onUploadGameData }: HeaderProps) {
+export default function Header({ gameVersion, versionTimestamp, onUploadGameData }: HeaderProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -35,7 +36,8 @@ export default function Header({ gameVersion, onUploadGameData }: HeaderProps) {
           </span>
           {gameVersion && (
             <span className="hidden sm:inline-block text-xs text-gray-500 bg-gray-800 px-2 py-0.5 rounded">
-              game v{gameVersion}
+              game v{gameVersion.replace(/^v/, "")}
+              {typeof versionTimestamp === "string" && ` · data ${versionTimestamp.slice(0, 10)}`}
             </span>
           )}
         </div>

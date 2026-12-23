@@ -10,6 +10,8 @@ class Buff {
   uniqueHrid: string;
   typeHrid: string;
   ratioBoost: number;
+  ratioBoostCap: number;
+  isPerDamageDealt: boolean;
   flatBoost: number;
   duration: number;
   startTime: number;
@@ -17,6 +19,8 @@ class Buff {
   multiplierPerSkillLevel: number;
 
   constructor(buff: BuffData, level: number = 1) {
+    this.ratioBoostCap = buff.ratioBoostCap ?? 0;
+    this.isPerDamageDealt = buff.isPerDamageDealt ?? false;
     this.uniqueHrid = buff.uniqueHrid;
     this.typeHrid = buff.typeHrid;
     this.ratioBoost = buff.ratioBoost + (level - 1) * buff.ratioBoostLevelBonus;

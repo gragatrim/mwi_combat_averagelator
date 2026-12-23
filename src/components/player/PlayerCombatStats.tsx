@@ -10,6 +10,7 @@ import Equipment from "../../engine/equipment";
 import Consumable from "../../engine/consumable";
 import Ability from "../../engine/ability";
 import Buff from "../../engine/buff";
+import { COMBAT_TALISMAN_SPECIALS } from "../../engine/talisman";
 
 interface PlayerCombatStatsProps {
   playerConfig: PlayerConfig;
@@ -263,6 +264,7 @@ export default function PlayerCombatStats({
             muted={cd.defensiveMaxDamage === 0}
           />
           <StatRow label="Task Damage" value={signedPct(cs.taskDamage)} />
+          {!!cs.finisher && <StatRow label="Finisher (below 50% HP)" value={signedPct(cs.finisher)} />}
 
           {/* Amplify & Penetration */}
           <SectionHeader title="Amplify & Penetration" />
@@ -287,6 +289,7 @@ export default function PlayerCombatStats({
 
           {/* Defense */}
           <SectionHeader title="Defense" />
+          {!!cs.damageTaken && <StatRow label="Damage Taken" value={signedPct(cs.damageTaken)} />}
           <StatRow label="Stab Evasion" value={num(cd.stabEvasionRating)} />
           <StatRow label="Slash Evasion" value={num(cd.slashEvasionRating)} />
           <StatRow label="Smash Evasion" value={num(cd.smashEvasionRating)} />
@@ -299,6 +302,15 @@ export default function PlayerCombatStats({
 
           {/* Utility */}
           <SectionHeader title="Utility" />
+          {!!cs.talismanSlots && (
+            <>
+              <StatRow label="Talisman Slots" value={String(cs.talismanSlots)} />
+              <StatRow label="Talisman Power" value={signedPct(cs.talismanPower ?? 0)} />
+              {COMBAT_TALISMAN_SPECIALS.map(key => cs[key] > 0 && (
+                <StatRow key={key} label={formatHrid(key)} value={pct(cs[key])} />
+              ))}
+            </>
+          )}
           <StatRow label="Tenacity" value={num(cs.tenacity)} />
           <StatRow label="Threat" value={num(cs.threat)} />
           <StatRow label="Drink Concentration" value={signedPct(cs.drinkConcentration)} muted={cs.drinkConcentration === 0} />

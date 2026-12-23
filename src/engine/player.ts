@@ -15,7 +15,6 @@ import type {
   AchievementData,
 } from "./types";
 import {
-  EQUIPMENT_SLOTS,
   EQUIPMENT_COMBAT_STAT_KEYS,
   DEFAULT_COMBAT_STYLE_HRID,
   DEFAULT_DAMAGE_TYPE_HRID,
@@ -27,6 +26,8 @@ import type Ability from "./ability";
 import type Consumable from "./consumable";
 import type Equipment from "./equipment";
 import Buff from "./buff";
+import { aggregateTalismanStats, COMBAT_TALISMAN_SPECIALS } from "./talisman";
+import type { TalismanItemConfig } from "./types";
 
 // -----------------------------------------------------------------------------
 // Player
@@ -37,6 +38,10 @@ class Player extends CombatUnit {
   wisdomBuffBonus: number = 0;
   /** Per-player additional XP multiplier. Set before sim. */
   additionalXpMultiplier: number = 1.0;
+  /** Combat talismans socketed in the player's belt. */
+  talismans: TalismanItemConfig[] = [];
+  /** Cached gameData reference for talisman modifier lookups during stat updates. */
+  private gameDataRef: GameData | null = null;
 
   override equipment: Record<EquipmentSlotHrid | string, Equipment | null> = {
     "/equipment_types/head": null,
@@ -49,6 +54,7 @@ class Player extends CombatUnit {
     "/equipment_types/off_hand": null,
     "/equipment_types/pouch": null,
     "/equipment_types/back": null,
+    "/equipment_types/belt": null,
   };
 
   constructor() {
@@ -100,6 +106,11 @@ class Player extends CombatUnit {
     player.magicLevel = dto.magicLevel;
 
     player.hrid = dto.hrid;
+    player.gameDataRef = gameData;
+    player.talismans = dto.talismans ? dto.talismans.map((t) => ({
+      typeHrid: t.typeHrid,
+      lines: (t.lines ?? []).map((l) => ({ ...l })),
+    })) : [];
 
     // Equipment
     for (const [key, value] of Object.entries(dto.equipment)) {
@@ -247,6 +258,33 @@ class Player extends CombatUnit {
         .reduce((prev, cur) => prev + cur, 0);
     }
 
+    // Apply socketed combat talisman modifiers scaled by the equipped belt's talismanPower
+    for (const key of COMBAT_TALISMAN_SPECIALS) this.combatDetails.combatStats[key] = 0;
+    const belt = this.equipment["/equipment_types/belt"];
+    if (belt && this.gameDataRef && this.talismans.length > 0) {
+      const talismanSlots = Math.max(
+        0,
+        Math.floor(belt.getCombatStat("talismanSlots"))
+      );
+      const talismanPower = belt.getCombatStat("talismanPower");
+      if (talismanSlots > 0) {
+        const talismanBonuses = aggregateTalismanStats(
+          this.talismans,
+          "/talisman_types/combat",
+          talismanSlots,
+          talismanPower,
+          this.gameDataRef,
+          { combatStyleHrid: this.combatDetails.combatStats.combatStyleHrid }
+        );
+        for (const [statKey, value] of Object.entries(talismanBonuses)) {
+          if (statKey in this.combatDetails.combatStats) {
+            (this.combatDetails.combatStats as any)[statKey] =
+              ((this.combatDetails.combatStats as any)[statKey] ?? 0) + value;
+          }
+        }
+      }
+    }
+
     // Food / drink slots from pouch
     if (this.equipment["/equipment_types/pouch"]) {
       this.combatDetails.combatStats.foodSlots =
@@ -261,6 +299,7 @@ class Player extends CombatUnit {
     }
 
     // Delegate to base class for buff aggregation, derived ratings, etc.
+    this.baseDamageTaken = this.combatDetails.combatStats.damageTaken;
     super.updateCombatDetails();
   }
 }

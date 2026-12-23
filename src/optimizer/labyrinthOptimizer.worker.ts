@@ -12,7 +12,7 @@ import type {
 } from "./labyrinthOptimizer";
 import type { FullCharacterData, LabyrinthUpgradeState } from "../data/fullCharacterData";
 import type { GameData, EquipmentDTO } from "../engine/types";
-import { buildCrateBuffs, buildLabyrinthUpgradeBuffs, type CrateTier } from "../features/labyrinthSimulator";
+import { buildCrateBuffs, buildLabyrinthUpgradeBuffs, buildShrineBuffs, type CrateTier, type ShrineLevels } from "../features/labyrinthSimulator";
 
 // =============================================================================
 // Serialized types (Maps → plain objects for postMessage)
@@ -42,6 +42,7 @@ export interface LabOptWorkerStartMessage {
   coffeeCrate: CrateTier;
   foodCrate: CrateTier;
   labUpgrades: LabyrinthUpgradeState;
+  shrineLevels: ShrineLevels;
   wisdomBuffBonus: number;
   gameData: GameData;
   successRate: number;
@@ -115,6 +116,7 @@ self.onmessage = (event: MessageEvent<LabOptWorkerStartMessage>) => {
     coffeeCrate,
     foodCrate,
     labUpgrades,
+    shrineLevels,
     wisdomBuffBonus,
     gameData,
     successRate,
@@ -130,6 +132,7 @@ self.onmessage = (event: MessageEvent<LabOptWorkerStartMessage>) => {
     const crateBuffs = [
       ...buildCrateBuffs(coffeeCrate, foodCrate),
       ...buildLabyrinthUpgradeBuffs(labUpgrades),
+      ...buildShrineBuffs(shrineLevels, gameData),
     ];
 
     const result = optimizeLabyrinthLoadouts(

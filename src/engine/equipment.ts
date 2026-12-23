@@ -23,7 +23,11 @@ class Equipment {
       throw new Error("No equipment found for hrid: " + this.hrid);
     }
     this.gameItem = gameItem;
-    this.enhancementLevel = enhancementLevel;
+    // Older saved configs could contain +21 to +25 despite the table ending at +20.
+    this.enhancementLevel = Math.max(0, Math.min(
+      Math.floor(enhancementLevel) || 0,
+      gameData.enhancementLevelTotalBonusMultiplierTable.length - 1
+    ));
   }
 
   static createFromDTO(gameData: GameData, dto: EquipmentDTO): Equipment {
@@ -36,15 +40,9 @@ class Equipment {
       this.gameData.enhancementLevelTotalBonusMultiplierTable[this.enhancementLevel];
 
     const combatStats = this.gameItem.equipmentDetail!.combatStats;
-    const statValue = combatStats[combatStat];
-
-    if (statValue) {
-      const enhancementBonuses = this.gameItem.equipmentDetail!.combatEnhancementBonuses;
-      const enhancementBonus = enhancementBonuses[combatStat] || 0;
-      const stat = (statValue as number) + multiplier * enhancementBonus;
-      return stat;
-    }
-    return 0;
+    const statValue = combatStats[combatStat] ?? 0;
+    const enhancementBonus = this.gameItem.equipmentDetail!.combatEnhancementBonuses?.[combatStat] ?? 0;
+    return Number(statValue) + multiplier * enhancementBonus;
   }
 
   getCombatStyle(): CombatStyleHrid | string {

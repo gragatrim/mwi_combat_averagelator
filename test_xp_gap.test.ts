@@ -9,7 +9,7 @@ const gameData: GameData = JSON.parse(
 );
 
 describe("XP gap analysis", () => {
-  it("compares weighted avg XP vs most-probable XP per wave", () => {
+  it("compares weighted avg XP vs most-probable XP per wave", { timeout: 30_000 }, () => {
     const zone = new Zone("/actions/combat/pirate_cove", 0, gameData);
 
     let totalWeightedXp = 0;

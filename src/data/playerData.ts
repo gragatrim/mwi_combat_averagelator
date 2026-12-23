@@ -26,22 +26,15 @@ import type {
   EquipmentSlotHrid,
   GameData,
 } from "../engine/types";
+import { EQUIPMENT_SLOTS } from "../engine/constants";
+import { parseSlottedTalismans } from "./talismans";
 
 // ---------------------------------------------------------------------------
 // All combat-relevant equipment type hrids
 // ---------------------------------------------------------------------------
 
 const COMBAT_EQUIPMENT_TYPES = new Set<string>([
-  "/equipment_types/head",
-  "/equipment_types/body",
-  "/equipment_types/legs",
-  "/equipment_types/feet",
-  "/equipment_types/hands",
-  "/equipment_types/main_hand",
-  "/equipment_types/two_hand",
-  "/equipment_types/off_hand",
-  "/equipment_types/pouch",
-  "/equipment_types/back",
+  ...EQUIPMENT_SLOTS,
   "/equipment_types/neck",
   "/equipment_types/earrings",
   "/equipment_types/ring",
@@ -61,27 +54,6 @@ const SKILL_HRID_TO_LEVEL: Record<string, keyof PlayerConfig> = {
   "/skills/ranged": "rangedLevel",
   "/skills/magic": "magicLevel",
 };
-
-// ---------------------------------------------------------------------------
-// Equipment slot types (all slots the player DTO supports)
-// ---------------------------------------------------------------------------
-
-const ALL_EQUIPMENT_SLOT_TYPES = [
-  "head",
-  "body",
-  "legs",
-  "feet",
-  "hands",
-  "off_hand",
-  "pouch",
-  "neck",
-  "earrings",
-  "ring",
-  "back",
-  "main_hand",
-  "two_hand",
-  "charm",
-] as const;
 
 // ---------------------------------------------------------------------------
 // Custom Error
@@ -180,6 +152,10 @@ function parseToolashaFormat(
   gameData: GameData | undefined,
   hrid: string
 ): PlayerConfig {
+  const character = data.character as Record<string, unknown> | undefined;
+  if (hrid === "player" && typeof character?.name === "string" && character.name.trim()) {
+    hrid = character.name.trim();
+  }
   // --- Skills ---
   const skills = parseToolashaSkills(data);
 
@@ -208,6 +184,7 @@ function parseToolashaFormat(
     rangedLevel: skills.rangedLevel,
     magicLevel: skills.magicLevel,
     equipment,
+    talismans: parseSlottedTalismans(data.characterTalismans, "/talisman_types/combat", gameData, true),
     food,
     drinks,
     abilities,
@@ -276,9 +253,21 @@ function parseToolashaEquipment(
     }
   }
 
-  // If we did not get equipment from combatUnit, try characterItems
+  // Some exports have a combatUnit without a belt field. Never infer a
+  // socketed belt from inventory order.
+  if (!equipment["/equipment_types/belt"] && Array.isArray(data.characterItems)) {
+    const belt = data.characterItems.find(i => i?.itemLocationHrid === "/item_locations/belt");
+    if (belt?.itemHrid && (!gameData || gameData.itemDetailMap[belt.itemHrid]?.equipmentDetail?.type === "/equipment_types/belt")) {
+      equipment["/equipment_types/belt"] = {
+        hrid: belt.itemHrid,
+        enhancementLevel: asNonNegativeInt(belt.enhancementLevel, 0),
+      };
+    }
+  }
+
+  // If we did not get other equipment from combatUnit, try characterItems
   // (the full inventory approach, requires gameData to look up equipment types)
-  if (Object.keys(equipment).length === 0 && gameData) {
+  if (!Object.keys(equipment).some(slot => slot !== "/equipment_types/belt") && gameData) {
     const characterItems = data.characterItems;
     if (Array.isArray(characterItems)) {
       // Collect all equippable combat items
@@ -298,7 +287,7 @@ function parseToolashaEquipment(
         if (!gameItem?.equipmentDetail) continue;
 
         const equipType = gameItem.equipmentDetail.type;
-        if (!COMBAT_EQUIPMENT_TYPES.has(equipType)) continue;
+        if (equipType === "/equipment_types/belt" || !COMBAT_EQUIPMENT_TYPES.has(equipType)) continue;
 
         // Check level requirements
         if (!meetsLevelRequirements(gameItem.equipmentDetail.levelRequirements, skills)) {
@@ -579,6 +568,9 @@ function parseSimplifiedFormat(
     rangedLevel,
     magicLevel,
     equipment,
+    talismans: parseSlottedTalismans(
+      player.talismans ?? data.talismans ?? data.slottedTalismans, "/talisman_types/combat", gameData
+    ),
     food,
     drinks,
     abilities,
@@ -608,14 +600,11 @@ function parseSimplifiedEquipment(
       const locationHrid = String(e.itemLocationHrid ?? "");
       const equipType = locationHrid.replace("item_locations", "equipment_types");
 
-      for (const slotType of ALL_EQUIPMENT_SLOT_TYPES) {
-        if (equipType === `/equipment_types/${slotType}`) {
-          equipment[equipType] = {
-            hrid: itemHrid,
-            enhancementLevel: asNonNegativeInt(e.enhancementLevel, 0),
-          };
-          break;
-        }
+      if (COMBAT_EQUIPMENT_TYPES.has(equipType)) {
+        equipment[equipType] = {
+          hrid: itemHrid,
+          enhancementLevel: asNonNegativeInt(e.enhancementLevel, 0),
+        };
       }
     }
   } else if (rawEquipment && typeof rawEquipment === "object") {

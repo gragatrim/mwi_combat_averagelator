@@ -140,6 +140,7 @@ export const EQUIPMENT_SLOTS = [
   "/equipment_types/off_hand",
   "/equipment_types/pouch",
   "/equipment_types/back",
+  "/equipment_types/belt",
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -219,6 +220,10 @@ export const EQUIPMENT_COMBAT_STAT_KEYS = [
   "rangedExperience",
   "magicExperience",
   "retaliation",
+  "damageTaken",
+  "finisher",
+  "talismanSlots",
+  "talismanPower",
 ] as const;
 
 // ---------------------------------------------------------------------------
@@ -289,6 +294,8 @@ export const MONSTER_COMBAT_STAT_KEYS = [
   "autoAttackDamage",
   "abilityDamage",
   "retaliation",
+  "damageTaken",
+  "finisher",
 ] as const;
 
 // ---------------------------------------------------------------------------
