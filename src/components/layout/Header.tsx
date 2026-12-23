@@ -29,7 +29,7 @@ export default function Header({ gameVersion, versionTimestamp, onUploadGameData
       <div className="max-w-7xl mx-auto flex items-center justify-between">
         <div className="flex items-center gap-3">
           <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-            MWI Combat Averagelator
+            MWI Labyrinth Averagelator
           </h1>
           <span className="hidden sm:inline-block text-xs text-gray-500 bg-gray-800 px-2 py-0.5 rounded">
             b{__APP_VERSION__}

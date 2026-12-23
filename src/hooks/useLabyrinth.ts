@@ -2,9 +2,11 @@
 // useLabyrinth - React hook for running labyrinth max-level finder
 // =============================================================================
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
+import { loadDuelModule } from "../engine/labyrinth/loadDuel";
+import { createLabFight } from "../engine/labyrinth/fight";
 import type { GameData, PlayerConfig } from "../engine/types";
-import type { XpBonusSettings } from "./useSimulation";
+
 import {
   buildCrateBuffs,
   buildLabyrinthUpgradeBuffs,
@@ -16,6 +18,21 @@ import {
   type LabyrinthUpgradeLevels,
   type ShrineLevels,
 } from "../features/labyrinthSimulator";
+
+export interface XpBonusSettings {
+  communityBuffLevel: number;
+  mooPass: boolean;
+  additionalXpPercent: number;
+}
+
+export function computeWisdomBuffBonus({
+  communityBuffLevel,
+  mooPass,
+}: XpBonusSettings) {
+  const community =
+    communityBuffLevel > 0 ? 0.2 + 0.005 * (communityBuffLevel - 1) : 0;
+  return community + (mooPass ? 0.05 : 0);
+}
 
 export interface UseLabyrinthReturn {
   results: LabyrinthResult[] | null;
@@ -31,7 +48,7 @@ export interface UseLabyrinthReturn {
     monsterLoadoutMap?: Record<string, PlayerConfig>,
     successRate?: number,
     labUpgrades?: LabyrinthUpgradeLevels | null,
-    shrineLevels?: ShrineLevels | null
+    shrineLevels?: ShrineLevels | null,
   ) => void;
   clearResults: () => void;
 }
@@ -41,6 +58,14 @@ export function useLabyrinth(): UseLabyrinthReturn {
   const [isRunning, setIsRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<LabyrinthProgress | null>(null);
+
+  const generation = useRef(0);
+  useEffect(
+    () => () => {
+      generation.current++;
+    },
+    [],
+  );
 
   const runLabyrinth = useCallback(
     (
@@ -52,16 +77,19 @@ export function useLabyrinth(): UseLabyrinthReturn {
       monsterLoadoutMap?: Record<string, PlayerConfig>,
       successRate: number = 0.5,
       labUpgrades: LabyrinthUpgradeLevels | null = null,
-      shrineLevels: ShrineLevels | null = null
+      shrineLevels: ShrineLevels | null = null,
     ) => {
+      const run = ++generation.current;
       setIsRunning(true);
       setError(null);
       setResults(null);
       setProgress(null);
 
       // Use setTimeout to allow UI to update before blocking sim
-      setTimeout(() => {
+      setTimeout(async () => {
         try {
+          const module = await loadDuelModule();
+          if (run !== generation.current) return;
           // Build crate buffs + permanent labyrinth upgrade buffs + guild shrine
           // combat buffs. Seals are intentionally not applied — they have no
           // effect in labyrinth.
@@ -71,13 +99,7 @@ export function useLabyrinth(): UseLabyrinthReturn {
             ...buildShrineBuffs(shrineLevels, gameData),
           ];
 
-          const pb = xpBonuses.playerBonuses[0];
-          const communityWisdom =
-            xpBonuses.communityBuffLevel > 0
-              ? 0.2 + 0.005 * (xpBonuses.communityBuffLevel - 1)
-              : 0;
-          let wisdomBuffBonus = communityWisdom;
-          if (pb?.mooPass) wisdomBuffBonus += 0.05;
+          const wisdomBuffBonus = computeWisdomBuffBonus(xpBonuses);
 
           const labResults = findAllLabyrinthLevels(
             playerConfig,
@@ -87,7 +109,8 @@ export function useLabyrinth(): UseLabyrinthReturn {
             360,
             (p) => setProgress(p),
             monsterLoadoutMap,
-            successRate
+            successRate,
+            createLabFight(module, gameData, crateBuffs, wisdomBuffBonus),
           );
 
           setResults(labResults);
@@ -95,18 +118,22 @@ export function useLabyrinth(): UseLabyrinthReturn {
           setError(
             e instanceof Error
               ? e.message
-              : "Labyrinth simulation failed with an unknown error"
+              : "Labyrinth simulation failed with an unknown error",
           );
         } finally {
-          setIsRunning(false);
-          setProgress(null);
+          if (run === generation.current) {
+            setIsRunning(false);
+            setProgress(null);
+          }
         }
       }, 10);
     },
-    []
+    [],
   );
 
   const clearResults = useCallback(() => {
+    generation.current++;
+    setIsRunning(false);
     setResults(null);
     setError(null);
     setProgress(null);

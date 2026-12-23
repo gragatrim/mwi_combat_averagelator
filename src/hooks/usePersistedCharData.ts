@@ -2,39 +2,15 @@
 // usePersistedCharData — Persist raw character JSON to localStorage
 // =============================================================================
 // Keys used:
-//   mwi-averagelator:combat-slots  — JSON array of slot text for combat/zone ranking
 //   mwi-averagelator:lab-json      — raw text for labyrinth import
 //   mwi-averagelator:shrine-levels — guild shrine combat-track levels for the lab
 //   mwi-averagelator:lab-what-if   — hypothetical patch gear & talismans for the lab
 
 import type { LabWhatIfState } from "../features/labWhatIf";
 
-const COMBAT_KEY = "mwi-averagelator:combat-slots";
 const LAB_KEY = "mwi-averagelator:lab-json";
 const SHRINE_KEY = "mwi-averagelator:shrine-levels";
 const LAB_WHAT_IF_KEY = "mwi-averagelator:lab-what-if";
-
-export function saveCombatSlots(slots: string[]): void {
-  try {
-    localStorage.setItem(COMBAT_KEY, JSON.stringify(slots));
-  } catch {
-    // localStorage full or unavailable — silently ignore
-  }
-}
-
-export function loadCombatSlots(): string[] | null {
-  try {
-    const raw = localStorage.getItem(COMBAT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.every((s) => typeof s === "string")) {
-      if (parsed.some((s: string) => s.trim())) return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 export function saveLabJson(text: string): void {
   try {

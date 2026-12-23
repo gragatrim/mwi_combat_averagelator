@@ -425,7 +425,7 @@ class DeterministicSimulator {
     }
 
     // Diagnostic: end-of-sim summary
-    {
+    if (!this.config.isLabyrinth) {
       const hoursElapsed = this.simResult.totalSimTimeNs / 3.6e12;
       const totalEncounters = this.simResult.encounters;
       console.log(`[DIAG] Simulation complete: zone=${this.zone.hrid} tier=${this.zone.difficultyTier}`);
@@ -628,7 +628,7 @@ class DeterministicSimulator {
     }
 
     // Diagnostic: log player stats after full initialization
-    if (event.time === 0) {
+    if (!this.config.isLabyrinth && event.time === 0) {
       for (const player of this.players) {
         const cs = player.combatDetails.combatStats;
         const cd = player.combatDetails;
@@ -1813,7 +1813,7 @@ class DeterministicSimulator {
       this.dungeonRawXp += totalExp;
 
       // Diagnostic: log first 3 encounters
-      if (this.totalEncountersCompleted < 3) {
+      if (!this.config.isLabyrinth && this.totalEncountersCompleted < 3) {
         const killTimeMs = (this.simulationTime - this.encounterStartTime) / 1e6;
         console.log(`[DIAG] Encounter #${this.totalEncountersCompleted + 1}: killTime=${(killTimeMs / 1000).toFixed(2)}s`);
         console.log(`  enemies: ${this.enemies.map(e => `${e.hrid}(xp=${e.experience} rate=${e.experienceRate.toFixed(3)})`).join(', ')}`);

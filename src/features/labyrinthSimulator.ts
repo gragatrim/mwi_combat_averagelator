@@ -6,9 +6,8 @@
 // Time limit: 120 seconds per fight. No consumables; only crate buffs.
 // Since the sim is deterministic, each level only needs ONE fight.
 
-import type { GameData, PlayerConfig, BuffData } from "../engine/types";
+import type { GameData, PlayerConfig, BuffData, EquipmentDTO, ConsumableDTO, AbilityDTO } from "../engine/types";
 import Player from "../engine/player";
-import Monster from "../engine/monster";
 import Zone from "../engine/zone";
 import Ability from "../engine/ability";
 import Equipment from "../engine/equipment";
@@ -36,6 +35,9 @@ export interface LabyrinthProgress {
   currentLevel: number;
 }
 
+/** A fight with game data, buffs and the 120 second limit bound for one search. */
+export type LabyrinthFight = (config: PlayerConfig, monster: string, level: number) => LabyrinthFightResult;
+
 export interface LabyrinthFightResult {
   success: boolean;
   killTimeNs: number;
@@ -46,7 +48,7 @@ export interface LabyrinthFightResult {
 // =============================================================================
 
 const ONE_SECOND = 1e9;
-const LABYRINTH_TIME_LIMIT_NS = 120 * ONE_SECOND; // 2 minutes
+export const LABYRINTH_TIME_LIMIT_NS = 120 * ONE_SECOND; // 2 minutes
 const DEFAULT_CV = 0.10; // coefficient of variation for kill time distribution
 export const DEFAULT_LEVEL_CV = 0.05; // coefficient of variation for level-based variance (~5% deterministic bias)
 
@@ -486,28 +488,19 @@ export function buildLabyrinthUpgradeBuffs(levels: Partial<LabyrinthUpgradeLevel
 }
 
 // =============================================================================
-// Player Deps Builder (same as useSimulation)
+// Player factory dependencies
 // =============================================================================
 
-function buildPlayerDeps(gameData: GameData) {
+export function buildPlayerDeps(gameData: GameData) {
   return {
     Equipment: {
-      createFromDTO: (
-        dto: { hrid: string; enhancementLevel: number },
-        _gd: GameData
-      ) => Equipment.createFromDTO(gameData, dto),
+      createFromDTO: (dto: EquipmentDTO) => Equipment.createFromDTO(gameData, dto),
     },
     Consumable: {
-      createFromDTO: (
-        dto: { hrid: string; triggers: any[] },
-        _gd: GameData
-      ) => Consumable.createFromDTO(gameData, dto),
+      createFromDTO: (dto: ConsumableDTO) => Consumable.createFromDTO(gameData, dto),
     },
     Ability: {
-      createFromDTO: (
-        dto: { hrid: string; level: number; triggers: any[] },
-        _gd: GameData
-      ) => Ability.createFromDTO(gameData, dto),
+      createFromDTO: (dto: AbilityDTO) => Ability.createFromDTO(gameData, dto),
     },
   };
 }
@@ -559,16 +552,6 @@ export function simulateLabyrinthFight(
   const simTimeNs = simResult.totalSimTimeNs;
   const monsterKilled = simResult.encounters > 0;
 
-  // Log diagnostics for fights that took more than 50% of the time limit or failed
-  if (simTimeNs > timeLimitNs * 0.5 || !monsterKilled) {
-    const playerKey = Object.keys(simResult.playerStats).find(k => !k.startsWith('/'));
-    const ps = playerKey ? simResult.playerStats[playerKey] : null;
-    const overkillPct = ps && ps.totalPreClampDamageDealt > 0
-      ? ((1 - ps.totalDamageDealt / ps.totalPreClampDamageDealt) * 100).toFixed(1) : '0.0';
-    const oom = ps?.ranOutOfMana ? ` OOM=${(ps.outOfManaTimeNs / 1e9).toFixed(0)}s` : '';
-    console.error(`[LAB] ${monsterHrid.split('/').pop()} lvl=${targetLevel}: ${monsterKilled ? 'KILL' : 'FAIL'} time=${(simTimeNs / 1e9).toFixed(1)}s overkill=${overkillPct}%${oom} dps=${ps ? (ps.totalDamageDealt / (simTimeNs / 1e9)).toFixed(0) : '?'}`);
-  }
-
   return {
     success: monsterKilled,
     killTimeNs: monsterKilled ? simTimeNs : LABYRINTH_TIME_LIMIT_NS,
@@ -591,7 +574,9 @@ export function findMaxLabyrinthLevel(
   gameData: GameData,
   maxLevel: number = 360,
   onProgress?: (level: number) => void,
-  successRate: number = 0.5
+  successRate: number = 0.5,
+  fight: LabyrinthFight = (config, monster, level) =>
+    simulateLabyrinthFight(config, monster, level, crateBuffs, wisdomBuffBonus, gameData)
 ): { maxLevel: number; killTimeNs: number; rawMaxLevel: number } {
   // Binary search always uses the full 120s time limit to find the raw max
   let low = 1;
@@ -603,14 +588,7 @@ export function findMaxLabyrinthLevel(
     const mid = Math.floor((low + high) / 2);
     onProgress?.(mid);
 
-    const result = simulateLabyrinthFight(
-      playerConfig,
-      monsterHrid,
-      mid,
-      crateBuffs,
-      wisdomBuffBonus,
-      gameData
-    );
+    const result = fight(playerConfig, monsterHrid, mid);
 
     if (result.success) {
       bestLevel = mid;
@@ -629,14 +607,7 @@ export function findMaxLabyrinthLevel(
   // If adjusted level differs, run one more sim to get its kill time
   let finalKillTime = bestKillTime;
   if (adjustedLevel < rawMaxLevel && adjustedLevel > 0) {
-    const adjResult = simulateLabyrinthFight(
-      playerConfig,
-      monsterHrid,
-      adjustedLevel,
-      crateBuffs,
-      wisdomBuffBonus,
-      gameData
-    );
+    const adjResult = fight(playerConfig, monsterHrid, adjustedLevel);
     finalKillTime = adjResult.killTimeNs;
   }
 
@@ -729,7 +700,8 @@ export function findAllLabyrinthLevels(
   maxLevel: number = 360,
   onProgress?: (progress: LabyrinthProgress) => void,
   monsterLoadoutMap?: Record<string, PlayerConfig>,
-  successRate: number = 0.5
+  successRate: number = 0.5,
+  fight?: LabyrinthFight
 ): LabyrinthResult[] {
   const monsters = getLabyrinthMonsters(gameData);
   const results: LabyrinthResult[] = [];
@@ -745,7 +717,8 @@ export function findAllLabyrinthLevels(
       gameData,
       maxLevel,
       (currentLevel) => onProgress?.({ monsterHrid, currentLevel }),
-      successRate
+      successRate,
+      fight
     );
 
     const ccBonusCv = estimateMonsterCcCv(monsterHrid, gameData);

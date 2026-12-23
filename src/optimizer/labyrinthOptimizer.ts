@@ -16,6 +16,7 @@ import type {
 import type { FullCharacterData, CombatLoadout } from "../data/fullCharacterData";
 import Buff from "../engine/buff";
 import {
+  type LabyrinthFight,
   simulateLabyrinthFight,
   findMaxLabyrinthLevel,
   getLabyrinthMonsters,
@@ -60,6 +61,7 @@ export interface LabyrinthOptProgress {
   monstersCompleted: number;
   monstersTotal: number;
   simRunsSoFar: number;
+  weaponFraction?: number;
   detail?: string;
 }
 
@@ -274,7 +276,7 @@ function buildAbilityDTO(
 }
 
 /** Collect unique weapons from gear pool across main_hand and two_hand slots. */
-function collectWeaponPool(
+export function collectWeaponPool(
   gearPool: Map<string, EquipmentDTO[]>
 ): EquipmentDTO[] {
   const seen = new Set<string>();
@@ -512,6 +514,599 @@ function getEquippedWeaponHrid(config: PlayerConfig): string | null {
 // Main Optimizer
 // =============================================================================
 
+export interface LabSearchOptions {
+  charData: FullCharacterData;
+  defaultLoadoutId: string;
+  monsterOverrides: Record<string, string>;
+  successRate: number;
+  bestGearMode: BestGearMode;
+  useBestAbilities: boolean;
+  singleMonsterHrid: string | null;
+  ownedBackOnly: boolean;
+}
+
+interface Score {
+  maxLevel: number;
+  rawMaxLevel: number;
+  killTimeNs: number;
+  config: PlayerConfig;
+}
+
+export interface LabSearchPlan {
+  baselines: (Score & { monsterHrid: string; weaponCount: number })[];
+  simRuns: number;
+}
+
+export interface WeaponScore extends Score {
+  monsterIndex: number;
+  weaponIndex: number;
+  simRuns: number;
+}
+
+/** The baseline pass runs once. Each independent job then owns one entire
+ * greedy weapon search, including its mutable working copy of the loadout. */
+export function createLabSearch(
+  options: LabSearchOptions,
+  gameData: GameData,
+  crateBuffs: Buff[],
+  wisdomBuffBonus: number,
+  fight: LabyrinthFight = (config, monster, level) =>
+    simulateLabyrinthFight(config, monster, level, crateBuffs, wisdomBuffBonus, gameData)
+) {
+  const { charData, defaultLoadoutId, monsterOverrides, successRate, bestGearMode,
+    useBestAbilities, singleMonsterHrid, ownedBackOnly } = options;
+  const allMonsters = getLabyrinthMonsters(gameData);
+  const monsters = singleMonsterHrid && allMonsters.includes(singleMonsterHrid)
+    ? [singleMonsterHrid] : allMonsters;
+  const { abilityLevels, combatLoadouts } = charData;
+
+  if (!combatLoadouts.length) throw new Error("No combat loadouts found");
+  const defaultLoadout =
+    combatLoadouts.find((l) => l.id === defaultLoadoutId) ?? combatLoadouts[0];
+
+  // When bestGearMode is not "owned", build a pool from ALL equippable items
+  const gearPool = bestGearMode !== "owned"
+    ? buildAllGearPool(defaultLoadout.config, gameData, charData.gearPool, bestGearMode, ownedBackOnly)
+    : charData.gearPool;
+
+  // Collect weapon pool
+  const weaponPool = collectWeaponPool(gearPool).filter(w => w.hrid);
+
+  // Partition abilities into regular and special.
+  // When useBestAbilities is enabled, include ALL abilities from game data.
+  const allAbilityHrids = useBestAbilities
+    ? Object.keys(gameData.abilityDetailMap)
+    : Array.from(abilityLevels.keys());
+  const regularAbilities = allAbilityHrids.filter(
+    (h) => !gameData.abilityDetailMap[h]?.isSpecialAbility
+  );
+  const specialAbilities = allAbilityHrids.filter(
+    (h) => gameData.abilityDetailMap[h]?.isSpecialAbility
+  );
+
+  const baselineConfigs = monsters.map(hrid =>
+    (combatLoadouts.find(l => l.id === monsterOverrides[hrid]) ?? defaultLoadout).config
+  );
+
+  let simRuns = 0;
+  const simFight: LabyrinthFight = (config, monster, level) => {
+    simRuns++;
+    return fight(config, monster, level);
+  };
+  const findMax = (config: PlayerConfig, monster: string) =>
+    findMaxLabyrinthLevel(config, monster, crateBuffs, wisdomBuffBonus, gameData,
+      360, undefined, successRate, simFight);
+
+  function plan(onProgress?: (progress: LabyrinthOptProgress) => void): LabSearchPlan {
+    simRuns = 0;
+    const baselines = monsters.map((monsterHrid, mi) => {
+      onProgress?.({
+        phase: "baseline", monsterHrid, monstersCompleted: mi, monstersTotal: monsters.length,
+        simRunsSoFar: simRuns, detail: "Finding baseline level",
+      });
+      const config = baselineConfigs[mi];
+      return { monsterHrid, config, ...findMax(config, monsterHrid), weaponCount: weaponPool.length };
+    });
+
+    // In all-monster +10R mode, only optimize bottlenecks below the best floor.
+    if (bestGearMode === "best10R" && !singleMonsterHrid) {
+      const highest = Math.max(...baselines.map(b => b.maxLevel));
+      let floorMin = 0;
+      for (const [, min] of FLOORS) if (highest >= min) floorMin = min;
+      for (const b of baselines) if (b.maxLevel >= floorMin) b.weaponCount = 0;
+    }
+    return { baselines, simRuns };
+  }
+
+  function searchWeapon(monsterIndex: number, weaponIndex: number): WeaponScore {
+    simRuns = 0;
+    const monsterHrid = monsters[monsterIndex];
+    const baselineConfig = baselineConfigs[monsterIndex];
+    const weapon = weaponPool[weaponIndex];
+    // Get weapon's combat style
+    const weaponStyle = getWeaponCombatStyle(weapon.hrid, gameData);
+
+    // Start from the loadout that originally uses this weapon
+    const sourceLoadout = findLoadoutForWeapon(weapon, combatLoadouts);
+    const config = cloneConfig(sourceLoadout?.config ?? baselineConfig);
+
+    // Apply the weapon
+    setWeaponOnConfig(config, weapon, gameData);
+
+    // In best7/best10R mode, upgrade non-weapon slots to pool-quality gear
+    if (bestGearMode !== "owned") {
+      const skipSlots = (bestGearMode === "best10R" && !singleMonsterHrid) ? BEST10R_SKIP_SLOTS : undefined;
+      initializeGearFromPool(config, gearPool, skipSlots);
+    }
+
+    // Filter compatible abilities for this weapon style and damage type
+    const weaponDamageType = getWeaponDamageType(weapon.hrid, gameData);
+    const compatRegular = regularAbilities.filter((h) =>
+      isAbilityCompatible(h, weaponStyle, weaponDamageType, gameData)
+    );
+    const compatSpecial = specialAbilities.filter((h) =>
+      isAbilityCompatible(h, weaponStyle, weaponDamageType, gameData)
+    );
+
+    // Find initial level with this weapon + existing abilities
+    const initialResult = findMax(config, monsterHrid);
+    let currentResult: { maxLevel: number; killTimeNs: number } = initialResult;
+    let currentLevel = currentResult.maxLevel;
+
+    // --- Optimize ability slots (greedy) ---
+    // Track which abilities are already assigned to prevent duplicates
+    const usedAbilities = new Set<string>();
+    for (let slot = 0; slot < ABILITY_SLOT_COUNT; slot++) {
+      const existing = config.abilities[slot];
+      if (existing?.hrid) usedAbilities.add(existing.hrid);
+    }
+
+    for (let slot = 0; slot < ABILITY_SLOT_COUNT; slot++) {
+      const originalAbility = config.abilities[slot];
+      let bestAbility: AbilityDTO | null =
+        originalAbility && compatRegular.includes(originalAbility.hrid)
+          ? originalAbility
+          : null;
+
+      // If the equipped ability is incompatible, clear it and re-baseline
+      if (!bestAbility && originalAbility) {
+        config.abilities[slot] = null;
+        const rebaseResult = findMax(config, monsterHrid);
+        currentLevel = rebaseResult.maxLevel;
+        currentResult = rebaseResult;
+      }
+
+      let bestLevel = currentLevel;
+      let bestKillTime = currentResult.killTimeNs;
+
+      // Remove current slot's ability from used set so it can be reassigned here
+      if (originalAbility?.hrid) usedAbilities.delete(originalAbility.hrid);
+
+      for (const abilityHrid of compatRegular) {
+        // Skip abilities already assigned to other slots
+        if (usedAbilities.has(abilityHrid)) continue;
+
+        const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
+        config.abilities[slot] = dto;
+
+        // Quick test at current best level
+        const test = simFight(config, monsterHrid, bestLevel);
+        if (!test.success) {
+          // Strictly worse or equal, skip
+          continue;
+        }
+
+        // Probe upward
+        let probeLevel = bestLevel;
+        let probeKillTime = test.killTimeNs;
+        for (let delta = 1; delta <= 10; delta++) {
+          const next = simFight(config, monsterHrid, bestLevel + delta);
+          if (next.success) {
+            probeLevel = bestLevel + delta;
+            probeKillTime = next.killTimeNs;
+          } else {
+            break;
+          }
+        }
+
+        if (
+          probeLevel > bestLevel ||
+          (probeLevel === bestLevel && probeKillTime < bestKillTime)
+        ) {
+          bestLevel = probeLevel;
+          bestKillTime = probeKillTime;
+          bestAbility = dto;
+        }
+      }
+
+      // Also try empty slot
+      config.abilities[slot] = null;
+      const emptyTest =
+        currentLevel > 0
+          ? simFight(config, monsterHrid, currentLevel)
+          : { success: false, killTimeNs: 0 };
+      if (
+        emptyTest.success &&
+        currentLevel > bestLevel
+      ) {
+        // Empty is at least as good at current level, but we already checked others
+        // Only pick empty if it beats everything
+      }
+
+      // Set best ability for this slot and mark it as used
+      config.abilities[slot] = bestAbility;
+      if (bestAbility?.hrid) usedAbilities.add(bestAbility.hrid);
+      // Record unconditionally: a candidate can win on the kill-time
+      // tie-break without raising the level, and leaving currentResult on the
+      // old, slower config makes every later kill-time comparison bogus.
+      currentLevel = bestLevel;
+      currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
+    }
+
+
+
+    // --- Test ability permutations ---
+    // The greedy pass above found the best SET of abilities, but order matters:
+    // the engine casts only the first ability that triggers each tick. Testing
+    // all permutations (max 4! = 24) finds the optimal casting priority order.
+    {
+      const chosenAbilities = config.abilities
+        .filter((a): a is AbilityDTO => a != null && !!a.hrid);
+
+      if (chosenAbilities.length >= 2) {
+        const perms = permutations(chosenAbilities);
+        let bestPermLevel = currentLevel;
+        let bestPermKillTime = currentResult.killTimeNs;
+        let bestPermOrder = chosenAbilities;
+
+        for (const perm of perms) {
+          // Fill ability slots with this permutation
+          for (let s = 0; s < ABILITY_SLOT_COUNT; s++) {
+            config.abilities[s] = perm[s] ?? null;
+          }
+
+          const test = simFight(config, monsterHrid, bestPermLevel);
+          if (!test.success) continue;
+
+          // Probe upward
+          let probeLevel = bestPermLevel;
+          let probeKillTime = test.killTimeNs;
+          for (let delta = 1; delta <= 10; delta++) {
+            const next = simFight(config, monsterHrid, bestPermLevel + delta);
+            if (next.success) {
+              probeLevel = bestPermLevel + delta;
+              probeKillTime = next.killTimeNs;
+            } else {
+              break;
+            }
+          }
+
+          if (
+            probeLevel > bestPermLevel ||
+            (probeLevel === bestPermLevel && probeKillTime < bestPermKillTime)
+          ) {
+            bestPermLevel = probeLevel;
+            bestPermKillTime = probeKillTime;
+            bestPermOrder = [...perm];
+          }
+        }
+
+        // Apply the best permutation
+        for (let s = 0; s < ABILITY_SLOT_COUNT; s++) {
+          config.abilities[s] = bestPermOrder[s] ?? null;
+        }
+        if (bestPermLevel > currentLevel ||
+            (bestPermLevel === currentLevel && bestPermKillTime < currentResult.killTimeNs)) {
+          currentLevel = bestPermLevel;
+          currentResult = { maxLevel: bestPermLevel, killTimeNs: bestPermKillTime };
+        }
+      }
+    }
+
+    // --- Optimize special ability slot ---
+    {
+      let bestSpecial: AbilityDTO | null =
+        config.specialAbility && compatSpecial.includes(config.specialAbility.hrid)
+          ? config.specialAbility
+          : null;
+
+      // If the equipped special is incompatible, clear it and re-baseline
+      // so we compare compatible specials against the true "no special" performance.
+      if (!bestSpecial && config.specialAbility) {
+        config.specialAbility = null;
+        const noSpecialResult = findMax(config, monsterHrid);
+        currentLevel = noSpecialResult.maxLevel;
+        currentResult = noSpecialResult;
+      }
+
+      let bestLevel = currentLevel;
+      let bestKillTime = currentResult.killTimeNs;
+
+      for (const abilityHrid of compatSpecial) {
+        const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
+        config.specialAbility = dto;
+
+        const test = simFight(config, monsterHrid, bestLevel);
+        if (!test.success) continue;
+
+        let probeLevel = bestLevel;
+        let probeKillTime = test.killTimeNs;
+        for (let delta = 1; delta <= 10; delta++) {
+          const next = simFight(config, monsterHrid, bestLevel + delta);
+          if (next.success) {
+            probeLevel = bestLevel + delta;
+            probeKillTime = next.killTimeNs;
+          } else {
+            break;
+          }
+        }
+
+        if (
+          probeLevel > bestLevel ||
+          (probeLevel === bestLevel && probeKillTime < bestKillTime)
+        ) {
+          bestLevel = probeLevel;
+          bestKillTime = probeKillTime;
+          bestSpecial = dto;
+        }
+      }
+
+      // Also try no special
+      config.specialAbility = null;
+      const emptyTest =
+        currentLevel > 0
+          ? simFight(config, monsterHrid, currentLevel)
+          : { success: false, killTimeNs: 0 };
+      if (emptyTest.success && currentLevel > bestLevel) {
+        bestSpecial = null;
+        bestLevel = currentLevel;
+      }
+
+      config.specialAbility = bestSpecial;
+      currentLevel = bestLevel;
+      currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
+    }
+
+    // --- Optimize non-weapon gear (greedy) ---
+    const isTwoHand = hasTwoHandWeapon(config);
+    const gearSlots = isTwoHand
+      ? NON_WEAPON_EQUIPMENT_SLOTS.filter(
+          (s) => s !== "/equipment_types/off_hand"
+        )
+      : NON_WEAPON_EQUIPMENT_SLOTS;
+
+    const effectiveGearSlots = bestGearMode === "best10R"
+      ? (singleMonsterHrid ? gearSlots : gearSlots.filter(s => !BEST10R_SKIP_SLOTS.has(s)))
+      : gearSlots;
+
+    for (const slot of effectiveGearSlots) {
+      const candidates = gearPool.get(slot);
+      if (!candidates || candidates.length <= 1) continue;
+
+      const originalItem = config.equipment[slot as EquipmentSlotHrid] ?? null;
+      let bestLevel = currentLevel;
+      let bestKillTime = currentResult.killTimeNs;
+      let bestItem: EquipmentDTO | null = originalItem;
+
+      for (const candidate of candidates) {
+        config.equipment[slot as EquipmentSlotHrid] = candidate;
+
+        const test =
+          bestLevel > 0
+            ? simFight(config, monsterHrid, bestLevel)
+            : { success: false, killTimeNs: 0 };
+
+        if (bestLevel === 0 || !test.success) {
+          // If bestLevel is 0, try finding if this gear lets us beat level 1
+          if (bestLevel === 0) {
+            const lvl1 = simFight(config, monsterHrid, 1);
+            if (lvl1.success) {
+              bestLevel = 1;
+              bestKillTime = lvl1.killTimeNs;
+              bestItem = candidate;
+              // Probe upward
+              for (let delta = 1; delta <= 10; delta++) {
+                const next = simFight(config, monsterHrid, 1 + delta);
+                if (next.success) {
+                  bestLevel = 1 + delta;
+                  bestKillTime = next.killTimeNs;
+                } else break;
+              }
+            }
+          }
+          continue;
+        }
+
+        // Probe upward
+        let probeLevel = bestLevel;
+        let probeKillTime = test.killTimeNs;
+        for (let delta = 1; delta <= 10; delta++) {
+          const next = simFight(config, monsterHrid, bestLevel + delta);
+          if (next.success) {
+            probeLevel = bestLevel + delta;
+            probeKillTime = next.killTimeNs;
+          } else break;
+        }
+
+        if (
+          probeLevel > bestLevel ||
+          (probeLevel === bestLevel && probeKillTime < bestKillTime)
+        ) {
+          bestLevel = probeLevel;
+          bestKillTime = probeKillTime;
+          bestItem = candidate;
+        }
+      }
+
+      config.equipment[slot as EquipmentSlotHrid] = bestItem;
+      currentLevel = bestLevel;
+      currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
+    }
+
+    // --- Re-optimize special ability after gear changes ---
+    // Gear optimization may have significantly changed the level, making
+    // a special ability worthwhile that wasn't at the pre-gear level.
+    // When no special is currently set, any compatible special that can
+    // clear the current level is preferred over having no special at all.
+    {
+      let bestLevel2 = currentLevel;
+      let bestKillTime2 = currentResult.killTimeNs;
+      let bestSpecial2: AbilityDTO | null = config.specialAbility ?? null;
+      const hadNoSpecial = !bestSpecial2;
+
+      for (const abilityHrid of compatSpecial) {
+        const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
+        config.specialAbility = dto;
+
+        const test = simFight(config, monsterHrid, bestLevel2);
+        if (!test.success) continue;
+
+        let probeLevel = bestLevel2;
+        let probeKillTime = test.killTimeNs;
+        for (let delta = 1; delta <= 10; delta++) {
+          const next = simFight(config, monsterHrid, bestLevel2 + delta);
+          if (next.success) {
+            probeLevel = bestLevel2 + delta;
+            probeKillTime = next.killTimeNs;
+          } else break;
+        }
+
+        if (
+          probeLevel > bestLevel2 ||
+          (probeLevel === bestLevel2 && probeKillTime < bestKillTime2) ||
+          // Filling an empty special slot: a special that merely holds the
+          // current level still beats an empty slot in the real (random)
+          // game, so take it — but among such candidates keep the fastest
+          // rather than whichever happened to be enumerated first.
+          (hadNoSpecial &&
+            probeLevel >= bestLevel2 &&
+            (!bestSpecial2 || probeKillTime < bestKillTime2))
+        ) {
+          bestLevel2 = probeLevel;
+          bestKillTime2 = probeKillTime;
+          bestSpecial2 = dto;
+        }
+      }
+
+      config.specialAbility = bestSpecial2;
+      currentLevel = bestLevel2;
+      currentResult = { maxLevel: bestLevel2, killTimeNs: bestKillTime2 };
+    }
+
+    // Final re-check with full binary search to get accurate max
+    const finalResult = findMax(config, monsterHrid);
+    let bestWeaponLevel = finalResult.maxLevel;
+    let rawMaxLevel = finalResult.rawMaxLevel;
+    let bestWeaponKillTime = finalResult.killTimeNs;
+    let bestWeaponConfig = config;
+
+    // Try tanky body+legs combos (best10R only)
+    if (bestGearMode === "best10R") {
+      const isMelee = MELEE_COMBAT_STYLES.has(weaponStyle ?? "");
+      for (const combo of TANKY_BODY_LEGS_COMBOS) {
+        if (combo.meleeOnly && !isMelee) continue;
+        const bodyItem = gearPool
+          .get("/equipment_types/body")
+          ?.find((p) => p.hrid === combo.bodyHrid);
+        const legsItem = gearPool
+          .get("/equipment_types/legs")
+          ?.find((p) => p.hrid === combo.legsHrid);
+        if (!bodyItem || !legsItem) continue;
+
+        const comboConfig = cloneConfig(config);
+        comboConfig.equipment["/equipment_types/body"] = { ...bodyItem };
+        comboConfig.equipment["/equipment_types/legs"] = { ...legsItem };
+
+        const comboResult = findMax(comboConfig, monsterHrid);
+        if (
+          comboResult.maxLevel > bestWeaponLevel ||
+          (comboResult.maxLevel === bestWeaponLevel &&
+            comboResult.killTimeNs < bestWeaponKillTime)
+        ) {
+          bestWeaponLevel = comboResult.maxLevel;
+          rawMaxLevel = comboResult.rawMaxLevel;
+          bestWeaponKillTime = comboResult.killTimeNs;
+          bestWeaponConfig = comboConfig;
+        }
+      }
+    }
+
+    return {
+      monsterIndex, weaponIndex, simRuns, config: bestWeaponConfig,
+      maxLevel: bestWeaponLevel, rawMaxLevel, killTimeNs: bestWeaponKillTime,
+    };
+  }
+
+  return { plan, searchWeapon };
+}
+
+/** Reduce in any completion order. An exact tie belongs to the baseline,
+ * then to the earliest weapon in the original pool. */
+export function collectLabResults(
+  plan: LabSearchPlan,
+  onProgress?: (progress: LabyrinthOptProgress) => void
+) {
+  const { baselines } = plan;
+  const winners: (Score & { weaponIndex: number })[] = baselines.map(b => ({ ...b, weaponIndex: -1 }));
+  const completed = baselines.map(() => 0);
+  const totalJobs = baselines.reduce((sum, baseline) => sum + baseline.weaponCount, 0);
+  let finishedJobs = 0;
+  let done = baselines.filter(b => b.weaponCount === 0).length;
+  let simRuns = plan.simRuns;
+
+  function accept(score: WeaponScore) {
+    const i = score.monsterIndex;
+    const best = winners[i];
+    if (score.maxLevel > best.maxLevel ||
+        (score.maxLevel === best.maxLevel && (score.killTimeNs < best.killTimeNs ||
+          (score.killTimeNs === best.killTimeNs && score.weaponIndex < best.weaponIndex)))) {
+      winners[i] = score;
+    }
+    simRuns += score.simRuns;
+    finishedJobs++;
+    if (++completed[i] === baselines[i].weaponCount) done++;
+    onProgress?.({
+      phase: "optimizing", monsterHrid: baselines[i].monsterHrid, monstersCompleted: done,
+      monstersTotal: baselines.length, simRunsSoFar: simRuns,
+      weaponFraction: finishedJobs / totalJobs,
+      detail: `${completed[i]} / ${baselines[i].weaponCount} weapons`,
+    });
+  }
+
+  function result(): LabyrinthOptResult {
+    if (done !== baselines.length) throw new Error("Incomplete Labyrinth search");
+    const monsterResults = baselines.map((baseline, i) => {
+      const best = winners[i];
+      return {
+        monsterHrid: baseline.monsterHrid,
+        baselineLevel: baseline.maxLevel,
+        optimizedLevel: best.maxLevel,
+        rawOptimizedLevel: best.rawMaxLevel,
+        levelDelta: best.maxLevel - baseline.maxLevel,
+        optimizedConfig: best.config,
+        weaponHrid: getEquippedWeaponHrid(best.config),
+        changes: computeChanges(baseline.config, best.config),
+        killTimeNs: best.killTimeNs,
+      };
+    });
+    return {
+      monsterResults,
+      baselineTotalLevels: monsterResults.reduce((sum, r) => sum + r.baselineLevel, 0),
+      optimizedTotalLevels: monsterResults.reduce((sum, r) => sum + r.optimizedLevel, 0),
+      totalSimRuns: simRuns,
+    };
+  }
+  return { accept, result };
+}
+
+export function* labWeaponJobs(plan: LabSearchPlan) {
+  for (const [monsterIndex, baseline] of plan.baselines.entries()) {
+    for (let weaponIndex = 0; weaponIndex < baseline.weaponCount; weaponIndex++) {
+      yield { monsterIndex, weaponIndex };
+    }
+  }
+}
+
 export function optimizeLabyrinthLoadouts(
   charData: FullCharacterData,
   defaultLoadoutId: string,
@@ -526,648 +1121,16 @@ export function optimizeLabyrinthLoadouts(
   singleMonsterHrid: string | null = null,
   ownedBackOnly: boolean = false
 ): LabyrinthOptResult {
-  const allMonsters = getLabyrinthMonsters(gameData);
-  const monsters = singleMonsterHrid 
-    ? (allMonsters.includes(singleMonsterHrid) ? [singleMonsterHrid] : allMonsters)
-    : allMonsters;
-  const { abilityLevels, combatLoadouts } = charData;
-
-  const defaultLoadout =
-    combatLoadouts.find((l) => l.id === defaultLoadoutId) ?? combatLoadouts[0];
-
-  // When bestGearMode is not "owned", build a pool from ALL equippable items
-  const gearPool = bestGearMode !== "owned"
-    ? buildAllGearPool(defaultLoadout.config, gameData, charData.gearPool, bestGearMode, ownedBackOnly)
-    : charData.gearPool;
-
-  // Collect weapon pool
-  const weaponPool = collectWeaponPool(gearPool);
-  if (weaponPool.length === 0) {
-    // No weapons at all — treat unarmed as the only option
-    weaponPool.push({ hrid: "", enhancementLevel: 0 });
+  const search = createLabSearch({
+    charData, defaultLoadoutId, monsterOverrides, successRate, bestGearMode,
+    useBestAbilities, singleMonsterHrid, ownedBackOnly,
+  }, gameData, crateBuffs, wisdomBuffBonus);
+  const plan = search.plan(onProgress);
+  const collector = collectLabResults(plan, onProgress);
+  for (const { monsterIndex, weaponIndex } of labWeaponJobs(plan)) {
+    collector.accept(search.searchWeapon(monsterIndex, weaponIndex));
   }
-
-  // Partition abilities into regular and special.
-  // When useBestAbilities is enabled, include ALL abilities from game data.
-  const allAbilityHrids = useBestAbilities
-    ? Object.keys(gameData.abilityDetailMap)
-    : Array.from(abilityLevels.keys());
-  const regularAbilities = allAbilityHrids.filter(
-    (h) => !gameData.abilityDetailMap[h]?.isSpecialAbility
-  );
-  const specialAbilities = allAbilityHrids.filter(
-    (h) => gameData.abilityDetailMap[h]?.isSpecialAbility
-  );
-
-  let simRuns = 0;
-
-  const simFight = (
-    config: PlayerConfig,
-    monsterHrid: string,
-    level: number
-  ): { success: boolean; killTimeNs: number } => {
-    simRuns++;
-    return simulateLabyrinthFight(
-      config,
-      monsterHrid,
-      level,
-      crateBuffs,
-      wisdomBuffBonus,
-      gameData
-    );
-  };
-
-  const findMax = (
-    config: PlayerConfig,
-    monsterHrid: string
-  ): { maxLevel: number; rawMaxLevel: number; killTimeNs: number } => {
-    const res = findMaxLabyrinthLevelCounted(
-      config,
-      monsterHrid,
-      crateBuffs,
-      wisdomBuffBonus,
-      gameData,
-      successRate
-    );
-    simRuns += res.simCount;
-    return { maxLevel: res.maxLevel, rawMaxLevel: res.rawMaxLevel, killTimeNs: res.killTimeNs };
-  };
-
-  const monsterResults: MonsterOptResult[] = [];
-
-  // --- Pre-pass: compute all baselines first ---
-  // We need all baselines upfront so we can determine which floor is the
-  // player's current ceiling and skip monsters that already reach it.
-  const baselines: { monsterHrid: string; config: PlayerConfig; maxLevel: number; rawMaxLevel: number; killTimeNs: number }[] = [];
-  for (let mi = 0; mi < monsters.length; mi++) {
-    const monsterHrid = monsters[mi];
-    const overrideId = monsterOverrides[monsterHrid];
-    const baselineLoadout = overrideId
-      ? combatLoadouts.find((l) => l.id === overrideId) ?? defaultLoadout
-      : defaultLoadout;
-
-    onProgress?.({
-      phase: "baseline",
-      monsterHrid,
-      monstersCompleted: mi,
-      monstersTotal: monsters.length,
-      simRunsSoFar: simRuns,
-      detail: "Finding baseline level",
-    });
-
-    const result = findMax(baselineLoadout.config, monsterHrid);
-    baselines.push({ monsterHrid, config: baselineLoadout.config, maxLevel: result.maxLevel, rawMaxLevel: result.rawMaxLevel, killTimeNs: result.killTimeNs });
-  }
-
-  // Find the highest floor any monster can reach with current gear.
-  // A monster "reaches" a floor if its maxLevel >= that floor's minLevel.
-  // Monsters that can already reach this floor don't need optimization —
-  // only the ones that can't reach it are bottlenecks worth optimizing.
-  const bestBaselineLevel = Math.max(...baselines.map(b => b.maxLevel));
-  let bestFloorMin = 0;
-  for (const [, fmin] of FLOORS) {
-    if (bestBaselineLevel >= fmin) bestFloorMin = fmin;
-  }
-
-  for (let mi = 0; mi < monsters.length; mi++) {
-    const { monsterHrid, config: baselineConfig, maxLevel: baselineMaxLevel, rawMaxLevel: baselineRawLevel, killTimeNs: baselineKillTime } = baselines[mi];
-    const baseline = { maxLevel: baselineMaxLevel, rawMaxLevel: baselineRawLevel, killTimeNs: baselineKillTime };
-
-    onProgress?.({
-      phase: "optimizing",
-      monsterHrid,
-      monstersCompleted: mi,
-      monstersTotal: monsters.length,
-      simRunsSoFar: simRuns,
-      detail: "Trying weapons & abilities",
-    });
-
-    // In "best10R" mode, skip optimization for monsters that can already
-    // reach the highest floor any monster reaches — they're not the bottleneck.
-    if (bestGearMode === "best10R" && baseline.maxLevel >= bestFloorMin && !singleMonsterHrid) {
-      monsterResults.push({
-        monsterHrid,
-        baselineLevel: baseline.maxLevel,
-        optimizedLevel: baseline.maxLevel,
-        rawOptimizedLevel: baseline.rawMaxLevel,
-        levelDelta: 0,
-        optimizedConfig: baselineConfig,
-        weaponHrid: getEquippedWeaponHrid(baselineConfig),
-        changes: [],
-        killTimeNs: baseline.killTimeNs,
-      });
-      onProgress?.({
-        phase: "optimizing",
-        monsterHrid,
-        monstersCompleted: mi + 1,
-        monstersTotal: monsters.length,
-        simRunsSoFar: simRuns,
-      });
-      continue;
-    }
-
-    // Phase 2: Try each weapon candidate
-    let bestOverallLevel = baseline.maxLevel;
-    let bestOverallKillTime = baseline.killTimeNs;
-    let bestOverallConfig = baselineConfig;
-
-    for (const weapon of weaponPool) {
-      if (!weapon.hrid) continue; // Skip unarmed placeholder
-
-      // Get weapon's combat style
-      const weaponStyle = getWeaponCombatStyle(weapon.hrid, gameData);
-
-      // Start from the loadout that originally uses this weapon
-      const sourceLoadout = findLoadoutForWeapon(weapon, combatLoadouts);
-      const config = cloneConfig(sourceLoadout?.config ?? baselineConfig);
-
-      // Apply the weapon
-      setWeaponOnConfig(config, weapon, gameData);
-
-      // In best7/best10R mode, upgrade non-weapon slots to pool-quality gear
-      if (bestGearMode !== "owned") {
-        const skipSlots = (bestGearMode === "best10R" && !singleMonsterHrid) ? BEST10R_SKIP_SLOTS : undefined;
-        initializeGearFromPool(config, gearPool, skipSlots);
-      }
-
-      // Filter compatible abilities for this weapon style and damage type
-      const weaponDamageType = getWeaponDamageType(weapon.hrid, gameData);
-      const compatRegular = regularAbilities.filter((h) =>
-        isAbilityCompatible(h, weaponStyle, weaponDamageType, gameData)
-      );
-      const compatSpecial = specialAbilities.filter((h) =>
-        isAbilityCompatible(h, weaponStyle, weaponDamageType, gameData)
-      );
-
-      // Find initial level with this weapon + existing abilities
-      const initialResult = findMax(config, monsterHrid);
-      let currentResult: { maxLevel: number; killTimeNs: number } = initialResult;
-      let currentLevel = currentResult.maxLevel;
-
-      // --- Optimize ability slots (greedy) ---
-      // Track which abilities are already assigned to prevent duplicates
-      const usedAbilities = new Set<string>();
-      for (let slot = 0; slot < ABILITY_SLOT_COUNT; slot++) {
-        const existing = config.abilities[slot];
-        if (existing?.hrid) usedAbilities.add(existing.hrid);
-      }
-
-      for (let slot = 0; slot < ABILITY_SLOT_COUNT; slot++) {
-        const originalAbility = config.abilities[slot];
-        let bestAbility: AbilityDTO | null = 
-          originalAbility && compatRegular.includes(originalAbility.hrid)
-            ? originalAbility
-            : null;
-
-        // If the equipped ability is incompatible, clear it and re-baseline
-        if (!bestAbility && originalAbility) {
-          config.abilities[slot] = null;
-          const rebaseResult = findMax(config, monsterHrid);
-          currentLevel = rebaseResult.maxLevel;
-          currentResult = rebaseResult;
-        }
-
-        let bestLevel = currentLevel;
-        let bestKillTime = currentResult.killTimeNs;
-
-        // Remove current slot's ability from used set so it can be reassigned here
-        if (originalAbility?.hrid) usedAbilities.delete(originalAbility.hrid);
-
-        for (const abilityHrid of compatRegular) {
-          // Skip abilities already assigned to other slots
-          if (usedAbilities.has(abilityHrid)) continue;
-
-          const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
-          config.abilities[slot] = dto;
-
-          // Quick test at current best level
-          const test = simFight(config, monsterHrid, bestLevel);
-          if (!test.success) {
-            // Strictly worse or equal, skip
-            continue;
-          }
-
-          // Probe upward
-          let probeLevel = bestLevel;
-          let probeKillTime = test.killTimeNs;
-          for (let delta = 1; delta <= 10; delta++) {
-            const next = simFight(config, monsterHrid, bestLevel + delta);
-            if (next.success) {
-              probeLevel = bestLevel + delta;
-              probeKillTime = next.killTimeNs;
-            } else {
-              break;
-            }
-          }
-
-          if (
-            probeLevel > bestLevel ||
-            (probeLevel === bestLevel && probeKillTime < bestKillTime)
-          ) {
-            bestLevel = probeLevel;
-            bestKillTime = probeKillTime;
-            bestAbility = dto;
-          }
-        }
-
-        // Also try empty slot
-        config.abilities[slot] = null;
-        const emptyTest =
-          currentLevel > 0
-            ? simFight(config, monsterHrid, currentLevel)
-            : { success: false, killTimeNs: 0 };
-        if (
-          emptyTest.success &&
-          currentLevel > bestLevel
-        ) {
-          // Empty is at least as good at current level, but we already checked others
-          // Only pick empty if it beats everything
-        }
-
-        // Set best ability for this slot and mark it as used
-        config.abilities[slot] = bestAbility;
-        if (bestAbility?.hrid) usedAbilities.add(bestAbility.hrid);
-        // Record unconditionally: a candidate can win on the kill-time
-        // tie-break without raising the level, and leaving currentResult on the
-        // old, slower config makes every later kill-time comparison bogus.
-        currentLevel = bestLevel;
-        currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
-      }
-
-
-
-      // --- Test ability permutations ---
-      // The greedy pass above found the best SET of abilities, but order matters:
-      // the engine casts only the first ability that triggers each tick. Testing
-      // all permutations (max 4! = 24) finds the optimal casting priority order.
-      {
-        const chosenAbilities = config.abilities
-          .filter((a): a is AbilityDTO => a != null && !!a.hrid);
-
-        if (chosenAbilities.length >= 2) {
-          const perms = permutations(chosenAbilities);
-          let bestPermLevel = currentLevel;
-          let bestPermKillTime = currentResult.killTimeNs;
-          let bestPermOrder = chosenAbilities;
-
-          for (const perm of perms) {
-            // Fill ability slots with this permutation
-            for (let s = 0; s < ABILITY_SLOT_COUNT; s++) {
-              config.abilities[s] = perm[s] ?? null;
-            }
-
-            const test = simFight(config, monsterHrid, bestPermLevel);
-            if (!test.success) continue;
-
-            // Probe upward
-            let probeLevel = bestPermLevel;
-            let probeKillTime = test.killTimeNs;
-            for (let delta = 1; delta <= 10; delta++) {
-              const next = simFight(config, monsterHrid, bestPermLevel + delta);
-              if (next.success) {
-                probeLevel = bestPermLevel + delta;
-                probeKillTime = next.killTimeNs;
-              } else {
-                break;
-              }
-            }
-
-            if (
-              probeLevel > bestPermLevel ||
-              (probeLevel === bestPermLevel && probeKillTime < bestPermKillTime)
-            ) {
-              bestPermLevel = probeLevel;
-              bestPermKillTime = probeKillTime;
-              bestPermOrder = [...perm];
-            }
-          }
-
-          // Apply the best permutation
-          for (let s = 0; s < ABILITY_SLOT_COUNT; s++) {
-            config.abilities[s] = bestPermOrder[s] ?? null;
-          }
-          if (bestPermLevel > currentLevel ||
-              (bestPermLevel === currentLevel && bestPermKillTime < currentResult.killTimeNs)) {
-            currentLevel = bestPermLevel;
-            currentResult = { maxLevel: bestPermLevel, killTimeNs: bestPermKillTime };
-          }
-        }
-      }
-
-      // --- Optimize special ability slot ---
-      {
-        let bestSpecial: AbilityDTO | null = 
-          config.specialAbility && compatSpecial.includes(config.specialAbility.hrid)
-            ? config.specialAbility
-            : null;
-
-        // If the equipped special is incompatible, clear it and re-baseline
-        // so we compare compatible specials against the true "no special" performance.
-        if (!bestSpecial && config.specialAbility) {
-          config.specialAbility = null;
-          const noSpecialResult = findMax(config, monsterHrid);
-          currentLevel = noSpecialResult.maxLevel;
-          currentResult = noSpecialResult;
-        }
-
-        let bestLevel = currentLevel;
-        let bestKillTime = currentResult.killTimeNs;
-
-        for (const abilityHrid of compatSpecial) {
-          const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
-          config.specialAbility = dto;
-
-          const test = simFight(config, monsterHrid, bestLevel);
-          if (!test.success) continue;
-
-          let probeLevel = bestLevel;
-          let probeKillTime = test.killTimeNs;
-          for (let delta = 1; delta <= 10; delta++) {
-            const next = simFight(config, monsterHrid, bestLevel + delta);
-            if (next.success) {
-              probeLevel = bestLevel + delta;
-              probeKillTime = next.killTimeNs;
-            } else {
-              break;
-            }
-          }
-
-          if (
-            probeLevel > bestLevel ||
-            (probeLevel === bestLevel && probeKillTime < bestKillTime)
-          ) {
-            bestLevel = probeLevel;
-            bestKillTime = probeKillTime;
-            bestSpecial = dto;
-          }
-        }
-
-        // Also try no special
-        config.specialAbility = null;
-        const emptyTest =
-          currentLevel > 0
-            ? simFight(config, monsterHrid, currentLevel)
-            : { success: false, killTimeNs: 0 };
-        if (emptyTest.success && currentLevel > bestLevel) {
-          bestSpecial = null;
-          bestLevel = currentLevel;
-        }
-
-        config.specialAbility = bestSpecial;
-        currentLevel = bestLevel;
-        currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
-      }
-
-      // --- Optimize non-weapon gear (greedy) ---
-      const isTwoHand = hasTwoHandWeapon(config);
-      const gearSlots = isTwoHand
-        ? NON_WEAPON_EQUIPMENT_SLOTS.filter(
-            (s) => s !== "/equipment_types/off_hand"
-          )
-        : NON_WEAPON_EQUIPMENT_SLOTS;
-
-      const effectiveGearSlots = bestGearMode === "best10R"
-        ? (singleMonsterHrid ? gearSlots : gearSlots.filter(s => !BEST10R_SKIP_SLOTS.has(s)))
-        : gearSlots;
-
-      for (const slot of effectiveGearSlots) {
-        const candidates = gearPool.get(slot);
-        if (!candidates || candidates.length <= 1) continue;
-
-        const originalItem = config.equipment[slot as EquipmentSlotHrid] ?? null;
-        let bestLevel = currentLevel;
-        let bestKillTime = currentResult.killTimeNs;
-        let bestItem: EquipmentDTO | null = originalItem;
-
-        for (const candidate of candidates) {
-          config.equipment[slot as EquipmentSlotHrid] = candidate;
-
-          const test =
-            bestLevel > 0
-              ? simFight(config, monsterHrid, bestLevel)
-              : { success: false, killTimeNs: 0 };
-
-          if (bestLevel === 0 || !test.success) {
-            // If bestLevel is 0, try finding if this gear lets us beat level 1
-            if (bestLevel === 0) {
-              const lvl1 = simFight(config, monsterHrid, 1);
-              if (lvl1.success) {
-                bestLevel = 1;
-                bestKillTime = lvl1.killTimeNs;
-                bestItem = candidate;
-                // Probe upward
-                for (let delta = 1; delta <= 10; delta++) {
-                  const next = simFight(config, monsterHrid, 1 + delta);
-                  if (next.success) {
-                    bestLevel = 1 + delta;
-                    bestKillTime = next.killTimeNs;
-                  } else break;
-                }
-              }
-            }
-            continue;
-          }
-
-          // Probe upward
-          let probeLevel = bestLevel;
-          let probeKillTime = test.killTimeNs;
-          for (let delta = 1; delta <= 10; delta++) {
-            const next = simFight(config, monsterHrid, bestLevel + delta);
-            if (next.success) {
-              probeLevel = bestLevel + delta;
-              probeKillTime = next.killTimeNs;
-            } else break;
-          }
-
-          if (
-            probeLevel > bestLevel ||
-            (probeLevel === bestLevel && probeKillTime < bestKillTime)
-          ) {
-            bestLevel = probeLevel;
-            bestKillTime = probeKillTime;
-            bestItem = candidate;
-          }
-        }
-
-        config.equipment[slot as EquipmentSlotHrid] = bestItem;
-        currentLevel = bestLevel;
-        currentResult = { maxLevel: bestLevel, killTimeNs: bestKillTime };
-      }
-
-      // --- Re-optimize special ability after gear changes ---
-      // Gear optimization may have significantly changed the level, making
-      // a special ability worthwhile that wasn't at the pre-gear level.
-      // When no special is currently set, any compatible special that can
-      // clear the current level is preferred over having no special at all.
-      {
-        let bestLevel2 = currentLevel;
-        let bestKillTime2 = currentResult.killTimeNs;
-        let bestSpecial2: AbilityDTO | null = config.specialAbility ?? null;
-        const hadNoSpecial = !bestSpecial2;
-
-        for (const abilityHrid of compatSpecial) {
-          const dto = buildAbilityDTO(abilityHrid, abilityLevels, gameData, useBestAbilities);
-          config.specialAbility = dto;
-
-          const test = simFight(config, monsterHrid, bestLevel2);
-          if (!test.success) continue;
-
-          let probeLevel = bestLevel2;
-          let probeKillTime = test.killTimeNs;
-          for (let delta = 1; delta <= 10; delta++) {
-            const next = simFight(config, monsterHrid, bestLevel2 + delta);
-            if (next.success) {
-              probeLevel = bestLevel2 + delta;
-              probeKillTime = next.killTimeNs;
-            } else break;
-          }
-
-          if (
-            probeLevel > bestLevel2 ||
-            (probeLevel === bestLevel2 && probeKillTime < bestKillTime2) ||
-            // Filling an empty special slot: a special that merely holds the
-            // current level still beats an empty slot in the real (random)
-            // game, so take it — but among such candidates keep the fastest
-            // rather than whichever happened to be enumerated first.
-            (hadNoSpecial &&
-              probeLevel >= bestLevel2 &&
-              (!bestSpecial2 || probeKillTime < bestKillTime2))
-          ) {
-            bestLevel2 = probeLevel;
-            bestKillTime2 = probeKillTime;
-            bestSpecial2 = dto;
-          }
-        }
-
-        config.specialAbility = bestSpecial2;
-        currentLevel = bestLevel2;
-        currentResult = { maxLevel: bestLevel2, killTimeNs: bestKillTime2 };
-      }
-
-      // Final re-check with full binary search to get accurate max
-      const finalResult = findMax(config, monsterHrid);
-      let bestWeaponLevel = finalResult.maxLevel;
-      let bestWeaponKillTime = finalResult.killTimeNs;
-      let bestWeaponConfig = config;
-
-      // Try tanky body+legs combos (best10R only)
-      if (bestGearMode === "best10R") {
-        const isMelee = MELEE_COMBAT_STYLES.has(weaponStyle ?? "");
-        for (const combo of TANKY_BODY_LEGS_COMBOS) {
-          if (combo.meleeOnly && !isMelee) continue;
-          const bodyItem = gearPool
-            .get("/equipment_types/body")
-            ?.find((p) => p.hrid === combo.bodyHrid);
-          const legsItem = gearPool
-            .get("/equipment_types/legs")
-            ?.find((p) => p.hrid === combo.legsHrid);
-          if (!bodyItem || !legsItem) continue;
-
-          const comboConfig = cloneConfig(config);
-          comboConfig.equipment["/equipment_types/body"] = { ...bodyItem };
-          comboConfig.equipment["/equipment_types/legs"] = { ...legsItem };
-
-          const comboResult = findMax(comboConfig, monsterHrid);
-          if (
-            comboResult.maxLevel > bestWeaponLevel ||
-            (comboResult.maxLevel === bestWeaponLevel &&
-              comboResult.killTimeNs < bestWeaponKillTime)
-          ) {
-            bestWeaponLevel = comboResult.maxLevel;
-            bestWeaponKillTime = comboResult.killTimeNs;
-            bestWeaponConfig = comboConfig;
-          }
-        }
-      }
-
-      if (
-        bestWeaponLevel > bestOverallLevel ||
-        (bestWeaponLevel === bestOverallLevel &&
-          bestWeaponKillTime < bestOverallKillTime)
-      ) {
-        bestOverallLevel = bestWeaponLevel;
-        bestOverallKillTime = bestWeaponKillTime;
-        bestOverallConfig = cloneConfig(bestWeaponConfig);
-      }
-    }
-
-    // If no weapon worked (unarmed only), try optimizing with the baseline as-is
-    if (weaponPool.length === 1 && !weaponPool[0].hrid) {
-      bestOverallLevel = baseline.maxLevel;
-      bestOverallKillTime = baseline.killTimeNs;
-      bestOverallConfig = baselineConfig;
-    }
-
-    // Compute changes
-    const changes = computeChanges(baselineConfig, bestOverallConfig);
-
-    // Get the raw (unadjusted) max level for range display
-    const finalRaw = findMax(bestOverallConfig, monsterHrid);
-
-    monsterResults.push({
-      monsterHrid,
-      baselineLevel: baseline.maxLevel,
-      optimizedLevel: bestOverallLevel,
-      rawOptimizedLevel: finalRaw.rawMaxLevel,
-      levelDelta: bestOverallLevel - baseline.maxLevel,
-      optimizedConfig: bestOverallConfig,
-      weaponHrid: getEquippedWeaponHrid(bestOverallConfig),
-      changes,
-      killTimeNs: bestOverallKillTime,
-    });
-
-    onProgress?.({
-      phase: "optimizing",
-      monsterHrid,
-      monstersCompleted: mi + 1,
-      monstersTotal: monsters.length,
-      simRunsSoFar: simRuns,
-    });
-  }
-
-  const baselineTotalLevels = monsterResults.reduce(
-    (s, r) => s + r.baselineLevel,
-    0
-  );
-  const optimizedTotalLevels = monsterResults.reduce(
-    (s, r) => s + r.optimizedLevel,
-    0
-  );
-
-  return {
-    monsterResults,
-    baselineTotalLevels,
-    optimizedTotalLevels,
-    totalSimRuns: simRuns,
-  };
-}
-
-// =============================================================================
-// Counted binary search wrapper
-// =============================================================================
-
-function findMaxLabyrinthLevelCounted(
-  config: PlayerConfig,
-  monsterHrid: string,
-  crateBuffs: Buff[],
-  wisdomBuffBonus: number,
-  gameData: GameData,
-  successRate: number
-): { maxLevel: number; rawMaxLevel: number; killTimeNs: number; simCount: number } {
-  let simCount = 0;
-  const result = findMaxLabyrinthLevel(
-    config,
-    monsterHrid,
-    crateBuffs,
-    wisdomBuffBonus,
-    gameData,
-    360,
-    () => {
-      simCount++;
-    },
-    successRate
-  );
-  return { ...result, simCount };
+  return collector.result();
 }
 
 // =============================================================================

@@ -25,12 +25,9 @@ import type {
   MonsterOptResult,
 } from "../../optimizer/labyrinthOptimizer";
 import { EQUIPMENT_SLOTS } from "../../engine/constants";
-import type {
-  LabOptWorkerStartMessage,
-  LabOptWorkerOutMessage,
-} from "../../optimizer/labyrinthOptimizer.worker";
-import { serializeCharData } from "../../optimizer/labyrinthOptimizer.worker";
-import type { XpBonusSettings } from "../../hooks/useSimulation";
+import { LabyrinthPool } from "../../optimizer/labyrinthPool";
+import type { LabOptInput } from "../../optimizer/labyrinthOptimizer.worker";
+import { computeWisdomBuffBonus, type XpBonusSettings } from "../../hooks/useLabyrinth";
 import { saveLabJson, loadLabJson, saveShrineLevels, loadShrineLevels, saveLabWhatIf } from "../../hooks/usePersistedCharData";
 import { labMonsterOrderByHrid } from "../../features/labyrinthAnalyzer/constants";
 import {
@@ -122,17 +119,6 @@ function detectCrateTier(itemHrid: string): CrateTier {
   return "none";
 }
 
-function computeWisdomBuffBonus(xpBonuses: XpBonusSettings): number {
-  const communityWisdom =
-    xpBonuses.communityBuffLevel > 0
-      ? 0.2 + 0.005 * (xpBonuses.communityBuffLevel - 1)
-      : 0;
-  let bonus = communityWisdom;
-  const pb = xpBonuses.playerBonuses[0];
-  if (pb?.mooPass) bonus += 0.05;
-  return bonus;
-}
-
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -184,13 +170,14 @@ export default function LabyrinthPanel({
   const [showOptimizer, setShowOptimizer] = useState(false);
   const [optRunning, setOptRunning] = useState(false);
   const [optProgress, setOptProgress] = useState<LabyrinthOptProgress | null>(null);
-  const [optResult, setOptResult] = useState<LabyrinthOptResult | null>(null);
+  const [completed, setCompleted] = useState<{ input: LabOptInput; result: LabyrinthOptResult } | null>(null);
   const [optError, setOptError] = useState<string | null>(null);
   const [bestGearMode, setBestGearMode] = useState<BestGearMode>("owned");
   const [useBestAbilities, setUseBestAbilities] = useState(false);
   const [singleMonsterHrid, setSingleMonsterHrid] = useState<string | null>(null);
   const [ownedBackOnly, setOwnedBackOnly] = useState(false);
-  const optWorkerRef = useRef<Worker | null>(null);
+  const pool = useMemo(() => new LabyrinthPool(gameData), [gameData]);
+  useEffect(() => () => pool.cancel(), [pool]);
 
   // --- Derived data ---
   const labMonsters = useMemo(
@@ -200,7 +187,7 @@ export default function LabyrinthPanel({
       ),
     [gameData]
   );
-  const loadouts = charData?.combatLoadouts ?? [];
+  const loadouts = useMemo(() => charData?.combatLoadouts ?? [], [charData]);
   const defaultLoadout =
     loadouts.find((l) => l.id === defaultLoadoutId) ?? null;
 
@@ -243,7 +230,7 @@ export default function LabyrinthPanel({
       setFoodCrate(detectCrateTier(parsed.labyrinthCrates.foodCrate));
       setMonsterOverrides(parsed.labyrinthMonsterLoadouts);
       setShowImport(false);
-      setOptResult(null);
+      setCompleted(null);
       setParseStatus({
         type: "success",
         message: `Loaded ${parsed.hrid} \u2014 ${parsed.combatLoadouts.length} combat loadouts`,
@@ -255,7 +242,7 @@ export default function LabyrinthPanel({
           e instanceof Error ? e.message : "Failed to parse character data",
       });
     }
-  }, [jsonText, gameData]);
+  }, [jsonText, gameData, onRawCharData]);
 
   // Auto-parse restored JSON on first mount
   useEffect(() => {
@@ -287,7 +274,7 @@ export default function LabyrinthPanel({
   }, [labUpgrades, onLabUpgradesChange]);
 
   // --- Run handler ---
-  const handleRun = useCallback(() => {
+  const handleRun = useCallback((optimized?: LabyrinthOptResult) => {
     if (!defaultLoadout) return;
 
     const loadoutMap: Record<string, PlayerConfig> = {};
@@ -306,6 +293,12 @@ export default function LabyrinthPanel({
       }
     }
 
+    // A single-monster search only replaces that monster's assignment.
+    for (const mr of optimized?.monsterResults ?? []) {
+      loadoutMap[mr.monsterHrid] = mr.optimizedConfig;
+      loadoutNameMap[mr.monsterHrid] = "Optimized";
+    }
+
     const effectiveDefault = applyCombatWhatIfToConfig(
       defaultLoadout.config,
       whatIfState,
@@ -315,112 +308,49 @@ export default function LabyrinthPanel({
     onRun(effectiveDefault, coffeeCrate, foodCrate, loadoutMap, successRate, loadoutNameMap, defaultLoadout.name, labUpgrades, shrineLevels);
   }, [defaultLoadout, monsterOverrides, loadouts, coffeeCrate, foodCrate, successRate, onRun, labUpgrades, shrineLevels, whatIfState, gameData]);
 
-  // --- Optimizer handlers ---
-  const handleOptimize = useCallback(() => {
-    if (!charData || !defaultLoadout) return;
+  // A result only belongs to the inputs that produced it. Edits during a
+  // search invalidate that run, including when a new character is imported.
+  const input = useMemo<LabOptInput | null>(() => charData && ({
+    charData: applyCombatWhatIfToCharData(charData, whatIfState, gameData),
+    defaultLoadoutId, monsterOverrides, coffeeCrate, foodCrate, labUpgrades,
+    shrineLevels, wisdomBuffBonus: computeWisdomBuffBonus(xpBonuses),
+    successRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly,
+  }), [charData, whatIfState, gameData, defaultLoadoutId, monsterOverrides,
+    coffeeCrate, foodCrate, labUpgrades, shrineLevels, xpBonuses, successRate,
+    bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly]);
+  const optResult = completed?.input === input ? completed.result : undefined;
 
+  useEffect(() => () => {
+    if (pool.running) pool.cancel();
+  }, [pool, input]);
+
+  async function handleOptimize() {
+    if (!input || !defaultLoadout) return;
     setOptRunning(true);
-    setOptResult(null);
+    setCompleted(null);
     setOptError(null);
     setOptProgress(null);
-
-    const worker = new Worker(
-      new URL(
-        "../../optimizer/labyrinthOptimizer.worker.ts",
-        import.meta.url
-      ),
-      { type: "module" }
-    );
-    optWorkerRef.current = worker;
-
-    worker.onmessage = (event: MessageEvent<LabOptWorkerOutMessage>) => {
-      const msg = event.data;
-      switch (msg.type) {
-        case "progress":
-          setOptProgress(msg.progress);
-          break;
-        case "result":
-          setOptResult(msg.result);
-          setOptRunning(false);
-          setOptProgress(null);
-          worker.terminate();
-          optWorkerRef.current = null;
-          break;
-        case "error":
-          setOptError(msg.message);
-          setOptRunning(false);
-          setOptProgress(null);
-          worker.terminate();
-          optWorkerRef.current = null;
-          break;
+    try {
+      // The pool can finish hundreds of weapons per second. Keep React
+      // updates off the path that dispatches the next weapon.
+      let lastUpdate = -Infinity;
+      const result = await pool.run(input, progress => {
+        const now = performance.now();
+        if (now - lastUpdate >= 75) {
+          setOptProgress(progress);
+          lastUpdate = now;
+        }
+      });
+      setCompleted({ input, result });
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) {
+        setOptError(error instanceof Error ? error.message : "Labyrinth optimization failed");
       }
-    };
-
-    worker.onerror = (e) => {
-      setOptError(e.message || "Optimizer worker error");
+    } finally {
       setOptRunning(false);
       setOptProgress(null);
-      worker.terminate();
-      optWorkerRef.current = null;
-    };
-
-    const effectiveCharData = applyCombatWhatIfToCharData(
-      charData,
-      whatIfState,
-      gameData
-    );
-
-    const startMsg: LabOptWorkerStartMessage = {
-      type: "start",
-      charData: serializeCharData(effectiveCharData),
-      defaultLoadoutId,
-      monsterOverrides,
-      coffeeCrate,
-      foodCrate,
-      labUpgrades,
-      shrineLevels,
-      wisdomBuffBonus: computeWisdomBuffBonus(xpBonuses),
-      gameData,
-      successRate,
-      bestGearMode,
-      useBestAbilities,
-      singleMonsterHrid,
-      ownedBackOnly,
-    };
-    worker.postMessage(startMsg);
-  }, [charData, defaultLoadout, defaultLoadoutId, monsterOverrides, coffeeCrate, foodCrate, labUpgrades, shrineLevels, xpBonuses, gameData, successRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly, whatIfState]);
-
-  const handleCancelOptimize = useCallback(() => {
-    if (optWorkerRef.current) {
-      optWorkerRef.current.terminate();
-      optWorkerRef.current = null;
     }
-    setOptRunning(false);
-    setOptProgress(null);
-  }, []);
-
-  const handleApplyOptResult = useCallback(() => {
-    if (!optResult || !defaultLoadout) return;
-
-    const loadoutMap: Record<string, PlayerConfig> = {};
-    const loadoutNameMap: Record<string, string> = {};
-    for (const mr of optResult.monsterResults) {
-      loadoutMap[mr.monsterHrid] = mr.optimizedConfig;
-      loadoutNameMap[mr.monsterHrid] = "Optimized";
-    }
-
-    onRun(
-      defaultLoadout.config,
-      coffeeCrate,
-      foodCrate,
-      loadoutMap,
-      successRate,
-      loadoutNameMap,
-      defaultLoadout.name,
-      labUpgrades,
-      shrineLevels
-    );
-  }, [optResult, defaultLoadout, coffeeCrate, foodCrate, successRate, onRun, labUpgrades, shrineLevels]);
+  }
 
   const canRun = !!defaultLoadout && !isRunning && !optRunning;
   const canOptimize = !!charData && !!defaultLoadout && !isRunning && !optRunning;
@@ -746,7 +676,7 @@ export default function LabyrinthPanel({
       {/* Run Button                                                        */}
       {/* ================================================================= */}
       <button
-        onClick={handleRun}
+        onClick={() => handleRun()}
         disabled={!canRun}
         className={`w-full py-2.5 rounded-lg text-sm font-semibold transition-colors cursor-pointer ${
           !canRun
@@ -908,7 +838,7 @@ export default function LabyrinthPanel({
                 </button>
               ) : (
                 <button
-                  onClick={handleCancelOptimize}
+                  onClick={() => pool.cancel()}
                   className="w-full py-2 rounded text-sm font-medium bg-red-800 hover:bg-red-700 text-white cursor-pointer transition-all"
                 >
                   Cancel
@@ -930,9 +860,7 @@ export default function LabyrinthPanel({
                     <div
                       className="bg-emerald-500 h-1.5 rounded-full transition-all"
                       style={{
-                        width: `${optProgress.monstersTotal > 0
-                          ? (optProgress.monstersCompleted / optProgress.monstersTotal) * 100
-                          : 0}%`,
+                        width: `${(optProgress.weaponFraction ?? 0) * 100}%`,
                       }}
                     />
                   </div>
@@ -958,7 +886,7 @@ export default function LabyrinthPanel({
                 <LabyrinthOptResults
                   result={optResult}
                   gameData={gameData}
-                  onApply={handleApplyOptResult}
+                  onApply={() => handleRun(optResult)}
                 />
               )}
             </div>
@@ -1399,8 +1327,8 @@ function ActiveBuffsPanel({
     xpBonuses.communityBuffLevel > 0
       ? 0.2 + 0.005 * (xpBonuses.communityBuffLevel - 1)
       : 0;
-  const mooPass = xpBonuses.playerBonuses[0]?.mooPass ? 0.05 : 0;
-  const additionalXp = (xpBonuses.playerBonuses[0]?.additionalXpPercent ?? 0) / 100;
+  const mooPass = xpBonuses.mooPass ? 0.05 : 0;
+  const additionalXp = xpBonuses.additionalXpPercent / 100;
 
   return (
     <div className="bg-gray-800 rounded-lg border border-gray-700 p-4 space-y-3">

@@ -1,73 +1,21 @@
-# React + TypeScript + Vite
+# MWI Labyrinth Averagelator
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Import a full Milky Way Idle character export to find the highest clearable level for each Labyrinth monster, try equipment and talismans, optimize loadouts, and analyze floors.
 
-Currently, two official plugins are available:
+**Find Max Levels** uses the selected loadout assignments and buffs. **Loadout Optimizer** searches each weapon with the existing greedy gear and ability search. It can miss a global optimum. **Apply & Re-Run** uses the winning loadouts for the selected monsters and preserves the other assignments.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+Character exports, shrine levels and hypothetical gear selections stay in browser storage. **Upload Game Data** replaces the bundled game definitions for the current session.
 
-## React Compiler
+## Development
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Run `npm ci`, then `npm run dev`. Run `npm run build` for a production build.
 
-## Expanding the ESLint configuration
+The browser loads the precompiled `src/engine/labyrinth/duel.wasm` asset. No native compiler is needed for a normal build. After editing `duel.c`, run `npm run build:lab-wasm` with Clang targeting wasm32 and wasm-ld installed. Include the regenerated asset with the source change. Keep the stat order, buff order and record sizes in `duelBridge.ts` synchronized with the C engine.
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+## Verification
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+Run `npx vitest run test_labyrinth_fast.test.ts` to compare the fast engine directly with the full simulator using bundled game data and synthetic characters. The full suite also uses local character exports and logs in `live_data/`.
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+The fast engine models one 120-second encounter. The full TypeScript simulator handles unsupported encounters and runs when WebAssembly is unavailable. Check both implementations when game data or combat formulas change.
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
-
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
+Each worker searches a whole weapon at a time. Ties favor the starting loadout, then the original weapon order. Workers share compiled code and retain parsed game data for up to a minute between runs. Each search starts with fresh character data, buffs and simulation caches.
