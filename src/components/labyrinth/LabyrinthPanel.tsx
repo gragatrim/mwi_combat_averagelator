@@ -43,12 +43,13 @@ import LabWhatIfPanel from "./LabWhatIfPanel";
 
 interface LabyrinthPanelProps {
   gameData: GameData;
+  targetClearRate: number;
+  onTargetClearRateChange: (rate: number) => void;
   onRun: (
     defaultConfig: PlayerConfig,
     coffeeCrate: CrateTier,
     foodCrate: CrateTier,
     monsterLoadoutMap: Record<string, PlayerConfig>,
-    successRate: number,
     loadoutNameMap: Record<string, string>,
     defaultLoadoutName: string,
     labUpgrades: LabyrinthUpgradeState | null,
@@ -125,6 +126,8 @@ function detectCrateTier(itemHrid: string): CrateTier {
 
 export default function LabyrinthPanel({
   gameData,
+  targetClearRate,
+  onTargetClearRateChange,
   onRun,
   isRunning,
   progress,
@@ -155,9 +158,6 @@ export default function LabyrinthPanel({
   const [shrineLevels, setShrineLevels] = useState<Record<string, number>>(
     () => loadShrineLevels() ?? {}
   );
-
-  // --- Clear rate state ---
-  const [successRate, setSuccessRate] = useState(0.5);
 
   // --- Loadout assignment ---
   const [defaultLoadoutId, setDefaultLoadoutId] = useState("");
@@ -305,8 +305,8 @@ export default function LabyrinthPanel({
       gameData
     );
 
-    onRun(effectiveDefault, coffeeCrate, foodCrate, loadoutMap, successRate, loadoutNameMap, defaultLoadout.name, labUpgrades, shrineLevels);
-  }, [defaultLoadout, monsterOverrides, loadouts, coffeeCrate, foodCrate, successRate, onRun, labUpgrades, shrineLevels, whatIfState, gameData]);
+    onRun(effectiveDefault, coffeeCrate, foodCrate, loadoutMap, loadoutNameMap, defaultLoadout.name, labUpgrades, shrineLevels);
+  }, [defaultLoadout, monsterOverrides, loadouts, coffeeCrate, foodCrate, onRun, labUpgrades, shrineLevels, whatIfState, gameData]);
 
   // A result only belongs to the inputs that produced it. Edits during a
   // search invalidate that run, including when a new character is imported.
@@ -314,9 +314,9 @@ export default function LabyrinthPanel({
     charData: applyCombatWhatIfToCharData(charData, whatIfState, gameData),
     defaultLoadoutId, monsterOverrides, coffeeCrate, foodCrate, labUpgrades,
     shrineLevels, wisdomBuffBonus: computeWisdomBuffBonus(xpBonuses),
-    successRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly,
+    successRate: targetClearRate, bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly,
   }), [charData, whatIfState, gameData, defaultLoadoutId, monsterOverrides,
-    coffeeCrate, foodCrate, labUpgrades, shrineLevels, xpBonuses, successRate,
+    coffeeCrate, foodCrate, labUpgrades, shrineLevels, xpBonuses, targetClearRate,
     bestGearMode, useBestAbilities, singleMonsterHrid, ownedBackOnly]);
   const optResult = completed?.input === input ? completed.result : undefined;
 
@@ -563,16 +563,17 @@ export default function LabyrinthPanel({
         {/* Target Clear Rate */}
         <div>
           <label className="block text-xs text-gray-400 mb-1">
-            Target Clear Rate
+            Target Clear Rate (combat and skilling)
           </label>
           <div className="flex gap-1">
             {CLEAR_RATE_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
-                onClick={() => setSuccessRate(opt.value)}
+                onClick={() => onTargetClearRateChange(opt.value)}
+                aria-pressed={targetClearRate === opt.value}
                 disabled={isRunning}
                 className={`flex-1 text-xs px-2 py-1.5 rounded border transition-colors cursor-pointer ${
-                  successRate === opt.value
+                  targetClearRate === opt.value
                     ? "bg-blue-600 border-blue-500 text-white"
                     : "bg-gray-900 border-gray-600 text-gray-400 hover:border-gray-500 hover:text-gray-300"
                 } ${isRunning ? "opacity-50 cursor-not-allowed" : ""}`}

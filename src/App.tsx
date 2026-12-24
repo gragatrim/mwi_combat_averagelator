@@ -40,6 +40,7 @@ function App() {
   const [labUpgrades, setLabUpgrades] = useState<LabyrinthUpgradeState | null>(
     null,
   );
+  const [targetClearRate, setTargetClearRate] = useState(0.5);
   const [labXpBonuses, setLabXpBonuses] = useState({
     communityBuffLevel: 0,
     mooPass: false,
@@ -60,7 +61,6 @@ function App() {
       coffeeCrate: CrateTier,
       foodCrate: CrateTier,
       monsterLoadoutMap: Record<string, PlayerConfig>,
-      successRate: number,
       loadoutNameMap: Record<string, string>,
       defaultLoadoutName: string,
       labUpgrades: LabyrinthUpgradeState | null,
@@ -76,12 +76,12 @@ function App() {
         labXpBonuses,
         gameData,
         monsterLoadoutMap,
-        successRate,
+        targetClearRate,
         labUpgrades,
         shrineLevels,
       );
     },
-    [labXpBonuses, gameData, runLabyrinth],
+    [labXpBonuses, gameData, runLabyrinth, targetClearRate],
   );
 
   // --- Loading state ---
@@ -145,6 +145,12 @@ function App() {
             <LabyrinthPanel
               gameData={gameData}
               onRun={handleRunLabyrinth}
+              targetClearRate={targetClearRate}
+              onTargetClearRateChange={(rate) => {
+                if (rate === targetClearRate) return;
+                setTargetClearRate(rate);
+                clearLabResults();
+              }}
               isRunning={labRunning}
               progress={labProgress}
               xpBonuses={labXpBonuses}
@@ -169,6 +175,7 @@ function App() {
             {labResults && labResults.length > 0 && (
               <LabyrinthResults
                 results={labResults}
+                targetClearRate={targetClearRate}
                 loadoutNameMap={labLoadoutNameMap}
                 defaultLoadoutName={labDefaultLoadoutName}
                 rawCharData={labRawCharData}

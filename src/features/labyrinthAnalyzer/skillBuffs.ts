@@ -244,11 +244,12 @@ export interface SkillGearOverrideItem {
 export type SkillGearOverrides = Record<string, SkillGearOverrideItem | null | undefined>;
 
 /** Build max owned enhancement level per itemHrid from characterItems. */
-function buildMaxOwnedEnhancementMap(charData: RawCharData): Map<string, number> {
+function buildMaxOwnedEnhancementMap(charData: RawCharData): Map<string, number> | null {
   const maxEnh = new Map<string, number>();
   const items = charData?.characterItems;
-  if (!Array.isArray(items)) return maxEnh;
+  if (!Array.isArray(items)) return null;
   for (const it of items) {
+    if (it?.count != null && Number(it.count) <= 0) continue;
     const hrid = it?.itemHrid as string | undefined;
     const enh = Number(it?.enhancementLevel ?? 0) || 0;
     if (hrid && enh > (maxEnh.get(hrid) ?? -1)) {
@@ -304,7 +305,7 @@ function computeLoadoutEquipmentBuffs(
   loadout: Record<string, unknown> | null,
   skillName: string,
   gameData: GameData,
-  maxOwnedEnh: Map<string, number>,
+  maxOwnedEnh: Map<string, number> | null,
   characterTalismans: unknown,
   whatIf?: SkillWhatIfOverrides
 ): {
@@ -334,11 +335,12 @@ function computeLoadoutEquipmentBuffs(
     if (parts.length < 4) continue;
     const itemHrid = parts[2];
     let enhLevel = parseInt(parts[3], 10) || 0;
-    if (!useExactEnhancement) {
+    // Automatic loadouts use the best copy still owned, even if the saved
+    // level was higher. Exports without an inventory only have the saved level.
+    if (maxOwnedEnh && !useExactEnhancement) {
       const ownedMax = maxOwnedEnh.get(itemHrid);
-      if (ownedMax != null && ownedMax > enhLevel) {
-        enhLevel = ownedMax;
-      }
+      if (ownedMax == null) continue;
+      enhLevel = ownedMax;
     }
     slots.set(normalizeWearableSlotKey(slotKey), { itemHrid, enhLevel });
   }
@@ -497,31 +499,40 @@ export function computeSkillBuffs(
     }
   }
 
-  // 2-4. House, community, achievement buffs
+  // These maps are already scaled. Equipment comes from the assigned loadout,
+  // and regular consumables and personal seals do not apply in the Labyrinth.
   const buffMapKeys = [
     "houseActionTypeBuffsMap",
     "communityActionTypeBuffsMap",
     "achievementActionTypeBuffsMap",
+    "guildActionTypeBuffsMap",
+    "mooPassActionTypeBuffsMap",
   ];
   for (const mapKey of buffMapKeys) {
     const buffList = (charData[mapKey] ?? {})[actionType] ?? [];
     if (!Array.isArray(buffList)) continue;
     for (const b of buffList) {
       const typeHrid = b.typeHrid ?? "";
-      const flat = b.flatBoost ?? 0;
+      const value = (b.flatBoost ?? 0) + (b.ratioBoost ?? 0);
       if (typeHrid === "/buff_types/efficiency") {
-        buffs.efficiency += flat;
+        buffs.efficiency += value;
+      } else if (typeHrid === "/buff_types/action_speed") {
+        buffs.actionSpeed += value;
+      } else if (typeHrid === "/buff_types/success_rate" || typeHrid === `/buff_types/${skillName}_success`) {
+        buffs.srBoost += value;
+      } else if (typeHrid === "/buff_types/labyrinth_double_progress") {
+        buffs.dpChance += value;
       } else if (typeHrid === "/buff_types/gathering" && GATHERING_SKILLS.has(skillName)) {
-        buffs.dpChance += flat;
+        buffs.dpChance += value;
       }
     }
   }
 
-  // 5. Crate buffs
+  // Crate buffs
   const crate = getCrateBuffs(charData, gameData);
   buffs.efficiency += crate.efficiency;
   buffs.srBoost += crate.successRate;
-  buffs.dpChance += crate.doubleProgress;
+  buffs.dpChance = Math.min(1, Math.max(0, buffs.dpChance + crate.doubleProgress));
   buffs.levelBoost = crate.levelBoosts[skillName] ?? DEFAULT_CRATE_LEVEL_BOOST;
 
   return buffs;

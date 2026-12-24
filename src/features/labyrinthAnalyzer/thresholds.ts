@@ -70,7 +70,8 @@ export function computeAllSkillThresholds(
   baseLevels: Record<string, number>,
   skipSkills: [string, string, number][] | null,
   upgradeOverride?: SkillUpgradeOverride,
-  whatIf?: SkillWhatIfOverrides
+  whatIf?: SkillWhatIfOverrides,
+  targetClearRate?: number
 ): SkillRoomData[] {
   const results: SkillRoomData[] = [];
 
@@ -91,7 +92,7 @@ export function computeAllSkillThresholds(
     // Seals are intentionally not applied — they have no effect in labyrinth.
     const buffs = computeSkillBuffs(skillName, charData, gameData, upgradeOverride, whatIf);
 
-    const calcMc = computeMaxClearableLevel(skillName, buffs, base);
+    const calcMc = computeMaxClearableLevel(skillName, buffs, base, targetClearRate);
     const eff = base + buffs.levelBoost;
     const threshold = calcMc > 0 ? calcMc - eff + 1 : 0;
 

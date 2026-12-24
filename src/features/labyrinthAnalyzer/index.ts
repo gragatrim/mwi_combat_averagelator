@@ -25,17 +25,20 @@ import {
   parseCombatLoadoutProfiles,
   getLabyrinthCombatLoadoutNameMap,
   type SkillGearOverrides,
+  type SkillUpgradeOverride,
   type SkillWhatIfOverrides,
 } from "./skillBuffs";
 import { computeAllSkillThresholds } from "./thresholds";
 import { analyze, computeBottleneck, computeSkipRecommendations, computeLabyrinthTargetFloor } from "./floorAnalysis";
 import { computeTorchBudget } from "./torchBudget";
-import { computeUpgradeOrder, type RecomputeSkillData } from "./upgradeOrder";
+import { computeUpgradeOrder } from "./upgradeOrder";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type RawCharData = Record<string, any>;
 
 export interface GenerateAnalysisOptions {
+  /** Minimum room clear probability used for the combat run and skilling thresholds. */
+  targetClearRate?: number;
   /** Optional override for skilling/combat upgrade levels edited in UI. */
   labUpgrades?: LabyrinthUpgradeState | null;
   /** Optional hypothetical skilling equipment overrides (e.g. Explorer's gear). */
@@ -50,7 +53,7 @@ export interface GenerateAnalysisOptions {
  * @param rawCharData Raw character JSON (the full init_character_data)
  * @param simResults Combat sim results from the averagelator (can be null)
  * @param gameData The game data from init_client_data.json
- * @param options Optional what-if overrides (upgrades, Explorer's gear, belt & talismans)
+ * @param options Target clear rate and optional what-if overrides
  */
 export function generateAnalysis(
   rawCharData: RawCharData,
@@ -82,11 +85,12 @@ export function generateAnalysis(
         }
       : undefined;
 
-  // Compute calculated skill thresholds (Markov chain).
-  // Seals are intentionally not applied — they have no effect in labyrinth.
-  const calcSkillData = computeAllSkillThresholds(
-    rawCharData, gameData, baseLevels, skipSkills, skillUpgradeOverride, whatIf
-  );
+  // Use the same clear target for the current build and every proposed upgrade.
+  const computeSkillData = (overrides?: SkillUpgradeOverride) =>
+    computeAllSkillThresholds(
+      rawCharData, gameData, baseLevels, skipSkills, overrides, whatIf, options?.targetClearRate
+    );
+  const calcSkillData = computeSkillData(skillUpgradeOverride);
 
   // Set up skill/combat room data
   const skillRooms = skipSkills ?? FALLBACK_SKILL_ROOMS;
@@ -159,11 +163,6 @@ export function generateAnalysis(
     resources.torch, targetFloor, results.floorResults, resources.beacon
   );
 
-  // Upgrade priority — supply a closure so skill upgrade marginal value is
-  // computed by re-deriving real maxClearable thresholds at hypothetical
-  // skill-upgrade levels (rather than a fixed effective-level boost).
-  const recomputeSkillData: RecomputeSkillData = (overrides) =>
-    computeAllSkillThresholds(rawCharData, gameData, baseLevels, skipSkills, overrides, whatIf);
   // Combat loadout profiles — used by the ranker to make cast/attack speed
   // scoring build-aware. A loadout running only buff abilities gets zero
   // credit for cast speed, etc.
@@ -171,7 +170,7 @@ export function generateAnalysis(
   const upgradePriority = computeUpgradeOrder(
     upgradeLevels, achievedFloor, results.floorResults, mf,
     results.skillData, results.combatData,
-    calcSkillData.length > 0 ? recomputeSkillData : null,
+    calcSkillData.length > 0 ? computeSkillData : null,
     combatLoadoutProfiles,
   );
 

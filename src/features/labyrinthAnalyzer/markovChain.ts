@@ -17,9 +17,11 @@ export function calcSkillRoomProb(
   dp: number,
   timeLimitMs: number = TIME_LIMIT_MS
 ): number {
-  if (workPower <= 0) return 0;
+  // The Labyrinth guide rounds down progress per success, before doubling.
+  const progress = Math.floor(workPower);
+  if (progress <= 0) return 0;
   const actions = Math.floor(timeLimitMs / workTimeMs);
-  const unitsNeeded = Math.ceil(totalNeeded / workPower);
+  const unitsNeeded = Math.ceil(totalNeeded / progress);
 
   if (unitsNeeded <= 0) return 1;
   if (actions <= 0) return 0;
@@ -112,5 +114,6 @@ export function estimateSuccessRate(effLevel: number, roomLevel: number, srBoost
   const diff = effLevel - roomLevel;
   const levelBonus = diff >= 0 ? diff * 0.005 : diff * 0.01;
   const sr = 0.70 * (1 + levelBonus + srBoost);
-  return Math.max(0, Math.min(1, sr));
+  // The 5% minimum applies to an action, not to clearing the room.
+  return Math.max(0.05, Math.min(1, sr));
 }

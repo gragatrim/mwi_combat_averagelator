@@ -21,6 +21,7 @@ type Tab = "maxLevels" | "analysis";
 
 interface LabyrinthResultsProps {
   results: LabyrinthResult[];
+  targetClearRate: number;
   loadoutNameMap: Record<string, string>;
   defaultLoadoutName: string;
   /** Raw character JSON for floor analysis (null if not available) */
@@ -35,6 +36,7 @@ interface LabyrinthResultsProps {
 
 export default function LabyrinthResults({
   results,
+  targetClearRate,
   loadoutNameMap,
   defaultLoadoutName,
   rawCharData,
@@ -54,11 +56,12 @@ export default function LabyrinthResults({
 
   const buildAnalysisOptions = useCallback(() => {
     return {
+      targetClearRate,
       labUpgrades: labUpgrades ?? null,
       skillGearOverrides: whatIfState ? toSkillGearOverrides(whatIfState) : undefined,
       beltAndTalismans: whatIfState?.beltAndTalismans ?? null,
     };
-  }, [labUpgrades, whatIfState]);
+  }, [targetClearRate, labUpgrades, whatIfState]);
 
   const handleGenerateAnalysis = useCallback(() => {
     if (!rawCharData) return;
@@ -99,7 +102,7 @@ export default function LabyrinthResults({
       // ignore transient error during live edit
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [whatIfState, labUpgrades, results, rawCharData, gameData]);
+  }, [buildAnalysisOptions, results, rawCharData, gameData]);
 
   const activeWhatIfCount = whatIfState ? countActiveWhatIf(whatIfState) : 0;
 
